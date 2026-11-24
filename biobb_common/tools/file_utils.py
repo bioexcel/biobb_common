@@ -1,7 +1,6 @@
 """Tools to work with files
 """
 import difflib
-import functools
 import logging
 import os
 import errno
@@ -363,43 +362,6 @@ def get_logs(
     err_Logger.setLevel(level)
 
     return out_Logger, err_Logger
-
-
-def launchlogger(func):
-    """Decorator to create the out_log and err_log"""
-    @functools.wraps(func)
-    def wrapper_log(*args, **kwargs):
-        # Imported here to avoid a circular import
-        from biobb_common.provenance import track
-
-        create_dir(create_name(path=args[0].path))
-        if args[0].disable_logs:
-            return track(args[0], func, *args, **kwargs)
-
-        # Create local out_log and err_log
-        args[0].out_log, args[0].err_log = get_logs(
-            path=args[0].path,
-            prefix=args[0].prefix,
-            step=args[0].step,
-            can_write_console=args[0].can_write_console_log,
-            can_write_file=args[0].can_write_file_log,
-            out_log_path=args[0].out_log_path,
-            err_log_path=args[0].err_log_path
-        )
-
-        try:
-            # Run the function, record its provenance if enabled and return its value
-            return track(args[0], func, *args, **kwargs)
-        finally:
-            # Close and remove handlers from out_log and err_log, also if the function raised
-            for log in [args[0].out_log, args[0].err_log]:
-                # Create a copy [:] of the handler list to be able to modify it while we are iterating
-                handlers = log.handlers[:]
-                for handler in handlers:
-                    handler.close()
-                    log.removeHandler(handler)
-
-    return wrapper_log
 
 
 def log(string: str, local_log: Optional[logging.Logger] = None, global_log: Optional[logging.Logger] = None, level: str = logging.INFO):
@@ -858,13 +820,13 @@ def check_argument(
                     errno.ENOENT, os.strerror(errno.ENOENT), not_found_error_string
                 )
             warnings.warn(not_found_error_string)
-    # else:
-    #     if not path.parent.exists():
-    #         not_found_dir_error_string = f"Path {path.parent} --- {module_name}: Unexisting {argument} directory."
-    #         log(not_found_dir_error_string, out_log)
-    #         if raise_exception:
-    #             raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), not_found_dir_error_string)
-    #         warnings.warn(not_found_dir_error_string)
+    else:
+        if not Path(str(path)).parent.exists():
+            not_found_dir_error_string = f"Path {Path(str(path)).parent} --- {module_name}: Unexisting {argument} directory."
+            log(not_found_dir_error_string, out_log)
+            if raise_exception:
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), not_found_dir_error_string)
+            warnings.warn(not_found_dir_error_string)
 
     if check_extensions and extension_list and type != "dir":
         no_extension_error_string = f"{module_name} {argument}: {path} has no extension. If you want to suppress this message, please set the check_extensions property to False"
@@ -889,3 +851,13 @@ def change_dir(destination):
         yield
     finally:
         os.chdir(cwd)
+
+
+def __getattr__(name: str):
+    # Clear error for the building blocks that still use the removed decorator
+    if name == "launchlogger":
+        raise ImportError("launchlogger was removed from biobb_common: remove the decorator, rename the launch() method of the "
+                          "building block to run() and remove its calls to check_restart() and stage_files(). BiobbObject.launch() "
+                          "opens the logs, checks the restart, stages the files, calls run() and records the provenance. "
+                          "Migrate a package with: python -m biobb_common.tools.migrate_launch <package_dir>")
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

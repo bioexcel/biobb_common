@@ -5,9 +5,12 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Iterator, Optional
 
 from biobb_common.tools import file_utils as fu
+
+# BiobbObject.launch (generic/biobb_object.py) executes every block inside a track() context: checks, staging and run().
+# This module must not import biobb_object, which imports it.
 
 # Lists where the paths of the written block crates are appended, one per active collect() context.
 # A ContextVar, so blocks running in other threads are not collected (see collect).
@@ -40,10 +43,20 @@ def collect(directory: Optional[Path] = None) -> Iterator[list[Path]]:
         _collectors.reset(token)
 
 
-def track(obj, func: Callable, *args, **kwargs) -> Any:
-    """Execute **func** and, if the **obj** has provenance enabled or runs inside
-    a collect() context, write the RO-Crate of the execution. Errors writing the
-    provenance are logged and never stop the building block.
+class Execution:
+    """Execution of a building block inside a track() context."""
+
+    def __init__(self) -> None:
+        #: Value returned by the block, set by BiobbObject.launch: 0 if it is skipped by the restart property
+        self.return_value: Any = 0
+
+
+@contextmanager
+def track(obj) -> Iterator[Execution]:
+    """Context of the execution of a building block. If the **obj** has provenance enabled or runs
+    inside a collect() context, the RO-Crate of the execution is written on exit: with the
+    return_value of the yielded Execution, or with the exception raised inside the context, which
+    is raised again. Errors writing the provenance are logged and never stop the building block.
 
     If the execution is skipped by the restart property, the latest crate of a
     previous execution of the same block with the same outputs is reused. If
@@ -51,21 +64,21 @@ def track(obj, func: Callable, *args, **kwargs) -> Any:
 
     Args:
         obj (BiobbObject): Building block being executed.
-        func (Callable): Function to execute, usually obj.launch.
     """
+    execution = Execution()
     if not is_enabled(obj):
-        return func(*args, **kwargs)
+        yield execution
+        return
 
-    # Same condition used by BiobbObject.check_restart to skip the execution
-    skipped = getattr(obj, "restart", False) and fu.check_complete_files(obj.io_dict.get("out", {}).values())
+    # Asked before the execution, which writes the outputs
+    skipped = obj.restart_skips()
     start_time = _now()
     try:
-        value = func(*args, **kwargs)
+        yield execution
     except Exception as error:
         _write(obj, start_time, error=error)
         raise
-    _write(obj, start_time, return_value=value, skipped=skipped)
-    return value
+    _write(obj, start_time, return_value=execution.return_value, skipped=skipped)
 
 
 def is_enabled(obj) -> bool:

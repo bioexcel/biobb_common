@@ -8,7 +8,6 @@ from typing import Optional
 
 from biobb_common.generic.biobb_object import BiobbObject
 from biobb_common.tools import file_utils as fu
-from biobb_common.tools.file_utils import launchlogger
 
 
 class FolderTest(BiobbObject):
@@ -63,19 +62,9 @@ class FolderTest(BiobbObject):
 
         self.n = properties.get('n', 4)
         self.file_prefix = properties.get('file_prefix', 'file')
-        # Check the properties
-        self.check_init(properties)
 
-    @launchlogger
-    def launch(self) -> int:
+    def run(self) -> int:
         """Execute the :class:`FolderTest <biobb_haddock.haddock.folder_test>` object."""
-        # tmp_files = []
-
-        # Setup Biobb
-        if self.check_restart():
-            return 0
-        self.stage_files()
-
         sandbox_output_folder = self.stage_io_dict["out"]["output_folder"]
         os.makedirs(sandbox_output_folder, exist_ok=True)
         # Just move the input files to the output

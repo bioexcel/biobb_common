@@ -11,11 +11,13 @@ from logging import Logger
 from pathlib import Path
 from pydoc import locate
 from sys import platform
-from typing import Optional, Union
+from contextlib import contextmanager
+from typing import Iterator, Optional, Union, final
 from biobb_common.configuration import settings
 from biobb_common.command_wrapper import cmd_wrapper
 from biobb_common.tools import file_utils as fu
 from biobb_common import biobb_global_properties
+from biobb_common.provenance import parameters, tracker
 
 
 class BiobbObject:
@@ -78,8 +80,10 @@ class BiobbObject:
     """
 
     def __init__(self, properties=None, **kwargs) -> None:  # type: ignore
+        # Properties of the block as they were given, checked by check_properties when the block is launched
+        self._init_properties: dict = dict(properties or {})
         # Merge global properties, priorizating local ones
-        properties = biobb_global_properties.dict() | properties or {}
+        properties = biobb_global_properties.dict() | self._init_properties
 
         # Input/Output files
         self.io_dict: dict[str, dict[str, str]] = {"in": {}, "out": {}}
@@ -141,6 +145,51 @@ class BiobbObject:
         except Exception:
             self.version = None
 
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        if "launch" in cls.__dict__:
+            raise TypeError(f"{cls.__name__} overrides launch(): rename it to run() and remove the @launchlogger decorator and "
+                            "the calls to check_restart() and stage_files(). BiobbObject.launch() opens the logs, checks the "
+                            "restart, stages the files, calls run() and records the provenance of the execution. "
+                            "Migrate a package with: python -m biobb_common.tools.migrate_launch <package_dir>")
+
+    @contextmanager
+    def open_logs(self) -> Iterator[None]:
+        """Create the step directory and the out_log and err_log (no logs with the disable_logs
+        property) and close the logs on exit, also on errors. Nested contexts reuse the open logs.
+        Used by :meth:`launch`, and by any other method that needs the logs outside :meth:`run`::
+
+            with self.open_logs():
+                fu.log("Message", self.out_log, self.global_log)
+        """
+        if self.out_log is not None and self.out_log.handlers:
+            # Nested context: the logs are open, reuse them and let the outer context close them
+            yield
+            return
+        fu.create_dir(fu.create_name(path=self.path))
+        if self.disable_logs:
+            yield
+            return
+        self.out_log, self.err_log = fu.get_logs(
+            path=self.path,
+            prefix=self.prefix,
+            step=self.step,
+            can_write_console=self.can_write_console_log,
+            can_write_file=self.can_write_file_log,
+            out_log_path=self.out_log_path,
+            err_log_path=self.err_log_path
+        )
+        try:
+            yield
+        finally:
+            # Close and remove the handlers of the out_log and err_log
+            for log in filter(None, [self.out_log, self.err_log]):
+                # Copy [:] of the handler list to modify it while iterating
+                for handler in log.handlers[:]:
+                    handler.close()
+                    log.removeHandler(handler)
+
     def check_arguments(
             self,
             output_files_created: bool = False,
@@ -166,16 +215,11 @@ class BiobbObject:
         if output_files_created:
             fu.log("", self.out_log, self.global_log)
 
-    def check_properties(
-        self,
-        properties: dict,
-        reserved_properties: Optional[set[str]] = None,
-        check_var_typing: bool = False,
-    ):
-        if not reserved_properties:
-            reserved_properties = set()
-        reserved_properties = {"system", "working_dir_path", "tool"}.union(reserved_properties)
-        reserved_properties = reserved_properties.union(set(self.global_properties_list))
+    def check_properties(self, check_var_typing: bool = False):
+        """Warn about the properties the block was created with that it does not have.
+        Called by :meth:`launch`."""
+        properties = self._init_properties
+        reserved_properties = {"system", "working_dir_path", "tool"}.union(self.global_properties_list)
         error_properties = set([prop for prop in properties.keys() if prop not in self.__dict__.keys()])
 
         # Check types
@@ -205,26 +249,38 @@ class BiobbObject:
                 % (error_property, close_property)
             )
 
-    def check_init(self, properties):
-        """Check that the arguments and properties passed have the correct types and formats."""
-        self.check_properties(properties)
-        self.check_arguments()
+    def prepare(self) -> None:
+        """Prepare the execution of the block: check the values of its properties, or anything else
+        that :meth:`check_properties` and :meth:`check_arguments` do not check, and create the
+        files that have to be staged with its inputs, adding them to the io_dict (ie: a stdin file).
+        Called by :meth:`launch` after the restart check and before :meth:`stage_files`. By default
+        it does nothing: blocks override it when needed."""
+
+    def restart_skips(self) -> bool:
+        """Return True if the execution is skipped by the restart property: the block has output
+        files and all of them exist. Used by :meth:`check_restart` and by the provenance
+        (:func:`provenance.tracker.track`), which asks before the execution writes the outputs."""
+        outputs = [path for path in self.io_dict.get("out", {}).values() if path]
+        return bool(self.restart and outputs and fu.check_complete_files(outputs))  # type: ignore
 
     def check_restart(self) -> bool:
+        """Log the version of the module and return True if the execution is skipped by the
+        restart property, see :meth:`restart_skips`. Called by :meth:`launch`."""
         if self.version:
             fu.log(
                 f"Module: {self.__module__} Version: {self.version}",
                 self.out_log, self.global_log
             )
 
-        if self.restart:
-            if fu.check_complete_files(self.io_dict["out"].values()):  # type: ignore
-                fu.log("Restart is enabled, this step: %s will the skipped" % self.step, self.out_log, self.global_log)
-                return True
+        if self.restart_skips():
+            fu.log("Restart is enabled, this step: %s will the skipped" % self.step, self.out_log, self.global_log)
+            return True
         return False
 
     def stage_files(self):
-        """Stage the input/output files in a temporal unique directory aka sandbox."""
+        """Stage the input/output files in a temporal unique directory aka sandbox. Called by
+        :meth:`launch` after :meth:`prepare` and before :meth:`run`. Blocks that do not use the
+        sandbox override it with an empty method."""
         if self.disable_sandbox:
             self.stage_io_dict = self.io_dict.copy()
             # If we are not using a sandbox, we use the current working directory as the unique directory
@@ -263,6 +319,45 @@ class BiobbObject:
                 elif io == "in":
                     # Default IN files in GMXLIB path like gmx_solvate -> input_solvent_gro_path (spc216.gro)
                     self.stage_io_dict[io][file_ref] = file_path.name
+
+    def run(self) -> int:
+        """Execute the tool wrapped by the building block and return its exit code (0 if it finished
+        correctly). Implemented by every block and called by :meth:`launch` with the logs open and
+        the files staged: :meth:`check_restart` and :meth:`stage_files` are not called here."""
+        raise NotImplementedError(f"{type(self).__name__} must implement run()")
+    
+    @final
+    def launch(self) -> int:
+        """Execute the building block. Blocks implement :meth:`run` and can not override this method.
+        With the logs open (:meth:`open_logs`) and inside :func:`provenance.tracker.track`, which
+        writes the RO-Crate of the execution if the provenance is enabled (provenance property or
+        workflow_provenance):
+
+        1. :meth:`check_properties` warns about the properties that the block does not have.
+        2. :meth:`check_arguments`: the input files and the directories of the output files must
+           exist, a FileNotFoundError is raised otherwise. The extensions that are not in the
+           documentation of the block give a warning.
+        3. :meth:`check_restart`: with the restart property, the block is not executed if its
+           output files exist and 0 is returned.
+        4. :meth:`prepare` checks the values of the properties and creates the files that the
+           block stages with its inputs.
+        5. :meth:`stage_files` copies the input files to the sandbox.
+        6. :meth:`run` executes the tool wrapped by the block.
+
+        The logs are closed at the end, also if any of the steps raises an exception.
+
+        Returns:
+            int: Value returned by :meth:`run`, 0 if the execution is skipped by the restart property.
+        """
+        with self.open_logs(), tracker.track(self) as execution:
+            self.check_properties()
+            self.check_arguments()
+            if not self.check_restart():
+                self.prepare()
+                self.stage_files()
+                # The provenance records the value returned by the block
+                execution.return_value = self.run()
+            return execution.return_value
 
     def create_cmd_line(self) -> None:
         """ The method modifies the `self.cmd` attribute in-place to contain the final
@@ -482,9 +577,8 @@ class BiobbObject:
             self.tmp_files.remove(str(os.getcwd()))
 
         if self.remove_tmp:
-            # Read the parameter files generated by the block (ie: grompp.mdp) before they are removed
-            from biobb_common.provenance.parameters import capture_parameters
-            capture_parameters(self)
+            # Provenance: read the parameter files generated by the block (ie: grompp.mdp) before they are removed
+            parameters.capture_parameters(self)
             fu.rm_file_list(self.tmp_files, self.out_log)
 
     def write_parameter_files(self, directory: str) -> list[str]:

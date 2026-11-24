@@ -477,6 +477,28 @@ of the execution (``object``) named as the file, with its parameters as ``valueR
 Other ``in`` files (ie: tleap or cpptraj scripts) are not namelists and are not read. The values are
 numbers when possible, otherwise text (ie: ``ref_t = "300 300"``).
 
+How it is recorded
+------------------
+
+Building blocks need no provenance code. Every block implements ``run()``, and ``BiobbObject.launch()``,
+which blocks can not override, executes it:
+
+1. ``BiobbObject.open_logs()`` creates the step directory and the ``out_log`` and ``err_log`` of the block.
+2. Inside the ``provenance.tracker.track()`` context it executes the steps of the block: ``check_properties()``,
+   ``check_arguments()``, ``check_restart()``, which skips the execution if the ``restart`` property is set
+   and the output files exist, ``prepare()``, ``stage_files()`` and ``run()``. Without provenance the context does nothing. With it, it
+   records the start and end times, the returned value or the exception and, after the execution, builds
+   a ``BlockRecord`` from the attributes of the block (``io_dict``, documented properties, ``cmd``,
+   container settings, wrapped software) and writes the block crate and its preview.
+3. The logs are closed, also when any of the steps raises an exception.
+
+``BiobbObject`` has two more connections with the provenance: ``restart_skips()`` tells if the execution
+is skipped by the ``restart`` property, and ``remove_tmp_files()`` reads the generated parameter files
+before removing them (see `Simulation parameters`_).
+
+``workflow_provenance`` collects the block crates written inside its context and merges them on exit.
+Errors writing the provenance are logged as warnings and never stop the block.
+
 Terms
 -----
 

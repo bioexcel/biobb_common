@@ -20,14 +20,12 @@ from biobb_common.provenance.parameters import block_parameters, parse_mdp, pars
 from biobb_common.provenance.record import BlockRecord, _edam_format, _file_records
 from biobb_common.provenance.software import WrappedSoftware
 from biobb_common.tools import test_fixtures as fx
-from biobb_common.tools.file_utils import launchlogger
 
 
 class FailingFolderTest(FolderTest):
     __doc__ = FolderTest.__doc__
 
-    @launchlogger
-    def launch(self) -> int:
+    def run(self) -> int:
         raise RuntimeError("Something went wrong")
 
 
@@ -35,11 +33,7 @@ class MdpFolderTest(FolderTest):
     """FolderTest generating a GROMACS mdp file in its sandbox, like grompp."""
     __doc__ = FolderTest.__doc__
 
-    @launchlogger
-    def launch(self) -> int:
-        if self.check_restart():
-            return 0
-        self.stage_files()
+    def run(self) -> int:
         self.output_mdp_path, = self.write_parameter_files(self.stage_io_dict["unique_dir"])
         os.makedirs(self.stage_io_dict["out"]["output_folder"], exist_ok=True)
         self.copy_to_host()

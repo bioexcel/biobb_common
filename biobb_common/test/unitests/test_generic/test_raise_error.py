@@ -2,7 +2,6 @@
 import subprocess
 import pytest
 from biobb_common.generic.biobb_object import BiobbObject
-from biobb_common.tools.file_utils import launchlogger
 
 
 class Block(BiobbObject):
@@ -17,9 +16,7 @@ class Block(BiobbObject):
         Block(properties={})
     """
 
-    @launchlogger
-    def launch(self):
-        self.stage_files()
+    def run(self):
         self.run_biobb()
         self.copy_to_host()
         self.remove_tmp_files()
@@ -47,7 +44,7 @@ def test_success_with_raise_error():
     assert _run(['true'], raise_error=True).return_code == 0
 
 
-def test_launchlogger_closes_logs_on_error(tmp_path):
+def test_launch_closes_logs_on_error(tmp_path):
     obj = Block(properties={'raise_error': True, 'can_write_console_log': False,
                             'path': str(tmp_path), 'sandbox_path': str(tmp_path)})
     obj.cmd = ['exit', '3']

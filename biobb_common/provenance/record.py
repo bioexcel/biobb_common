@@ -71,7 +71,7 @@ class BlockRecord:
     @classmethod
     def from_biobb_object(cls, obj, start_time: datetime, end_time: datetime,
                           return_value: Any = None, error: Optional[BaseException] = None, skipped: bool = False) -> "BlockRecord":
-        """Build the record from a BiobbObject after its launch() method has been executed.
+        """Build the record from a BiobbObject after its run() method has been executed.
         Executions skipped by the restart property have no start time, command line,
         wrapped software or environment, their end time is the last modification of the
         outputs and their parameters are generated again from the properties."""
