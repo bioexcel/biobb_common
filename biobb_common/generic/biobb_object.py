@@ -595,10 +595,13 @@ class BiobbObject:
         self.tmp_files.append(tmp_file)
         return tmp_file
 
-    def create_tmp_dir(self) -> str:
+    def create_tmp_dir(self, log: bool = False) -> str:
         """Create a folder with a unique name in the sandbox, or in ``sandbox_path`` when there is
-        none, and return its path. It is removed by :meth:`remove_tmp_files`."""
-        tmp_dir = fu.create_unique_dir(self._tmp_parent(), "tmpdir_", out_log=self.out_log)
+        none, and return its path. It is removed by :meth:`remove_tmp_files`. With **log**, its
+        creation is written in the out_log."""
+        tmp_dir = fu.create_unique_dir(self._tmp_parent(), "tmpdir_")
+        if log:
+            fu.log(f"Creating {tmp_dir} temporary folder", self.out_log)
         self.tmp_files.append(tmp_dir)
         return tmp_dir
 

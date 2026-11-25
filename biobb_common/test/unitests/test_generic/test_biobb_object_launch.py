@@ -243,6 +243,17 @@ class TestBiobbObjectLaunch():
         block.remove_tmp_files()
         assert not Path(sandbox).exists()
 
+    def test_create_tmp_dir_log(self, tmp_path):
+        """The creation of a temporary folder is written in the out_log only with log=True."""
+        block = FolderTest(properties={**self.properties, "path": str(tmp_path / "step"), "sandbox_path": str(tmp_path)},
+                           input_folder=self.paths["input_folder"], output_folder=str(tmp_path / "output_folder"))
+        with block.open_logs():
+            block.stage_files()
+            silent = block.create_tmp_dir()
+            logged = block.create_tmp_dir(log=True)
+        log = "".join(p.read_text() for p in (tmp_path / "step").glob("*log*.out"))
+        assert f"Creating {logged} temporary folder" in log and silent not in log
+
     def test_tmp_files_without_sandbox(self, tmp_path):
         """Blocks without sandbox create their temporary files in sandbox_path, and the command sees them there."""
         block = NoSandboxFolderTest(properties={**self.properties, "remove_tmp": True, "sandbox_path": str(tmp_path), "container_path": "docker"},
