@@ -223,6 +223,38 @@ class TestBiobbObjectLaunch():
         assert block.sandbox_file("input_folder") == str(sandbox / Path(self.paths["input_folder"]).name)
         assert Path(block.sandbox_file("input_folder")).is_dir()
 
+    @pytest.mark.parametrize("properties, expected", [({}, "{sandbox}/{name}"), ({"chdir_sandbox": True}, "{name}"),
+                                                      ({"container_path": "docker"}, "/data/{name}")])
+    def test_staged_path(self, tmp_path, properties, expected):
+        """create_tmp_file() and create_tmp_dir() in the sandbox, removed by remove_tmp_files(), and their path for the command."""
+        block = FolderTest(properties={**self.properties, **properties, "remove_tmp": True, "sandbox_path": str(tmp_path)},
+                           input_folder=self.paths["input_folder"], output_folder=str(tmp_path / "output_folder"))
+        block.stage_files()
+        sandbox = block.stage_io_dict["unique_dir"]
+        tmp_dir = block.create_tmp_dir()
+        tmp_file = block.create_tmp_file(".in")
+        assert Path(tmp_dir).parent == Path(sandbox) and Path(tmp_file).parent == Path(sandbox) and Path(tmp_dir).is_dir()
+        name = f"{Path(tmp_dir).name}/leap.in"
+        assert block.staged_path(Path(tmp_dir) / "leap.in") == expected.format(sandbox=sandbox, name=name)
+        assert block.staged_path(block.sandbox_file("output_folder")) == expected.format(sandbox=sandbox, name="output_folder")
+        if properties:
+            with pytest.raises(ValueError, match="is not in the sandbox"):
+                block.staged_path(tmp_path / "elsewhere.in")
+        block.remove_tmp_files()
+        assert not Path(sandbox).exists()
+
+    def test_tmp_files_without_sandbox(self, tmp_path):
+        """Blocks without sandbox create their temporary files in sandbox_path, and the command sees them there."""
+        block = NoSandboxFolderTest(properties={**self.properties, "remove_tmp": True, "sandbox_path": str(tmp_path), "container_path": "docker"},
+                                    input_folder=self.paths["input_folder"], output_folder=str(tmp_path / "output_folder"))
+        block.stage_files()
+        tmp_dir = block.create_tmp_dir()
+        tmp_file = block.create_tmp_file(".txt")
+        assert Path(tmp_dir).parent == tmp_path and Path(tmp_dir).is_dir() and Path(tmp_file).parent == tmp_path
+        assert block.staged_path(tmp_file) == tmp_file
+        block.remove_tmp_files()
+        assert not Path(tmp_dir).exists()
+
     def test_sandbox_file_without_sandbox(self, tmp_path):
         """The paths of io_dict: sandbox disabled, block without sandbox, optional files not given and unknown files."""
         paths = {"input_folder": self.paths["input_folder"], "output_folder": str(tmp_path / "output_folder")}

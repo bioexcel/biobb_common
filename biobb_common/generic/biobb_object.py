@@ -8,7 +8,7 @@ import subprocess
 import warnings
 import argparse
 from logging import Logger
-from pathlib import Path
+from pathlib import Path, PurePath
 from pydoc import locate
 from sys import platform
 from contextlib import contextmanager
@@ -570,16 +570,8 @@ class BiobbObject:
                     shutil.copy2(sandbox_file_path, dest_path)
 
     def sandbox_file(self, file_ref: str) -> Optional[str]:
-        """Return the path on the host of the input or output file **file_ref** of the block once it
-        is staged, for the Python code of :meth:`run` (the paths of ``self.stage_io_dict`` are the
-        ones of the command: inside the container, or file names with the chdir_sandbox property).
-        An output written there is copied to the host by :meth:`copy_to_host`. It is the path of
-        ``self.io_dict`` if the sandbox is disabled or the block does not stage its files, and None
-        for an optional file that was not given.
-
-        Raises:
-            KeyError: **file_ref** is not a file of the block.
-        """
+        """Go from an argument name (ie: ``"output_x"``) to the host path of the staged file, for
+        Python code. Without sandbox it is the ``io_dict`` path; None for an optional file not given."""
         if file_ref not in self.io_dict.get("in", {}) and file_ref not in self.io_dict.get("out", {}):
             raise KeyError(f"{file_ref} is not an input or output file of {type(self).__name__}")
         io = "out" if file_ref in self.io_dict.get("out", {}) else "in"
@@ -591,19 +583,38 @@ class BiobbObject:
             return str(path) if path else None
         return str(Path(unique_dir).joinpath(Path(staged).name))
 
-    def create_tmp_file(self, extension: str) -> None:
-        """Create a temporary file in the unique directory. These files are
-        removed when self.remove_tmp_files is called."""
-        tmp_file = fu.create_unique_file_path(self.stage_io_dict["unique_dir"], extension)
+    def _tmp_parent(self) -> str:
+        """The sandbox, or ``sandbox_path`` (the cwd by default) when there is none (before the
+        staging, or in a block without sandbox)."""
+        return str(self.stage_io_dict.get("unique_dir") or self.sandbox_path)
+
+    def create_tmp_file(self, extension: str) -> str:
+        """Return a unique path ending with **extension** (the file is not created) in the sandbox,
+        or in ``sandbox_path`` when there is none. It is removed by :meth:`remove_tmp_files`."""
+        tmp_file = fu.create_unique_file_path(self._tmp_parent(), extension)
         self.tmp_files.append(tmp_file)
         return tmp_file
 
-    def create_tmp_dir(self) -> None:
-        """Create a temporary directory in the unique directory. These directories are
-        removed when self.remove_tmp_files is called."""
-        tmp_dir = fu.create_unique_dir(self.stage_io_dict["unique_dir"], "tmpdir_", self.out_log)
+    def create_tmp_dir(self) -> str:
+        """Create a folder with a unique name in the sandbox, or in ``sandbox_path`` when there is
+        none, and return its path. It is removed by :meth:`remove_tmp_files`."""
+        tmp_dir = fu.create_unique_dir(self._tmp_parent(), "tmpdir_", out_log=self.out_log)
         self.tmp_files.append(tmp_dir)
         return tmp_dir
+
+    def staged_path(self, host_path: Union[str, Path]) -> str:
+        """Go from a host path inside the sandbox to the path the command uses (in the container,
+        or relative to the sandbox with ``chdir_sandbox``). ValueError if it is not in the sandbox."""
+        unique_dir = self.stage_io_dict.get("unique_dir")
+        if not unique_dir or self.disable_sandbox or not (self.container_path or self.chdir_sandbox):
+            return str(host_path)
+        try:
+            relative = Path(host_path).resolve().relative_to(Path(unique_dir).resolve())
+        except ValueError:
+            raise ValueError(f"{host_path} is not in the sandbox {unique_dir}: the command can not see it") from None
+        if self.container_path:
+            return str(PurePath(self.container_volume_path).joinpath(relative))
+        return str(relative)
 
     def remove_tmp_files(self):
         """Remove the files of self.tmp_files (the sandbox and the temporary files of the block)
