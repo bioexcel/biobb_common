@@ -1,4 +1,5 @@
 """Module containing the BiobbObject generic parent class."""
+import ast
 import difflib
 import importlib
 import logging
@@ -12,7 +13,7 @@ from pathlib import Path, PurePath
 from pydoc import locate
 from sys import platform
 from contextlib import contextmanager
-from typing import Iterator, Optional, Union, final
+from typing import Any, Iterator, Optional, Union, final
 from biobb_common.configuration import settings
 from biobb_common.command_wrapper import cmd_wrapper
 from biobb_common.tools import file_utils as fu
@@ -29,7 +30,7 @@ class BiobbObject:
     Args:
         properties (dict - Python dictionary object containing the tool parameters, not input/output files):
 
-            * **io_dict** (*dict*) - ({}) Input/Output files dictionary.
+            * **io_dict** (*dict*) - ({}) Input/Output files dictionary, built from the documented arguments, NOT read from the dictionary.
             * **container_path** (*str*) - (None)  Path to the binary executable of your container.
             * **container_image** (*str*) - (None) Container Image identifier. For Singularity/Apptainer, a local image file or a URL/registry reference; references are pulled once to $BIOBB_SINGULARITY_DIR (default ~/.biobb/singularity) and reused.
             * **container_volume_path** (*str*) - ("/data") Path to an internal directory in the container.
@@ -66,7 +67,7 @@ class BiobbObject:
             * **dev** (*str*) - (None) Development options.
             * **check_extensions** (*bool*) - (True) Check extensions of the input/output files.
             * **check_var_typing** (*bool*) - (True) Check typing of the input/output files.
-            * **locals_var_dict** (*dict*) - ({}) Local variables dictionary.
+            * **properties** (*dict*) - ({}) The properties of the block with the global properties, NOT read from the dictionary.
             * **doc_arguments_dict** (*dict*) - ({}) Documentation arguments dictionary.
             * **doc_properties_dict** (*dict*) - ({}) Documentation properties dictionary.
             * **provenance** (*bool*) - (False) [WF property] Write an RO-Crate with the provenance of the execution.
@@ -79,14 +80,27 @@ class BiobbObject:
 
     """
 
-    def __init__(self, properties=None, **kwargs) -> None:  # type: ignore
+    def __init__(self, /, properties: Optional[dict] = None, **kwargs) -> None:
+        """Go from the arguments and the properties of a block to its attributes: ``io_dict`` with the
+        documented arguments and one attribute per documented property (default from the docstring).
+        Blocks call ``super().__init__(**locals())`` as the first statement of their constructor."""
         # Properties of the block as they were given, checked by check_properties when the block is launched
         self._init_properties: dict = dict(properties or {})
         # Merge global properties, priorizating local ones
         properties = biobb_global_properties.dict() | self._init_properties
+        self.properties: dict = properties
+        self.doc_arguments_dict, self.doc_properties_dict = fu.get_doc_dicts(self.__doc__)
 
-        # Input/Output files
+        # Input/Output files: the documented arguments, as they were given, checked by check_arguments when the block is launched
+        self._init_arguments: dict = {argument: kwargs.get(argument) for argument in self.doc_arguments_dict}
         self.io_dict: dict[str, dict[str, str]] = {"in": {}, "out": {}}
+        for argument, value in self._init_arguments.items():
+            input_output = self.doc_arguments_dict[argument].get("input_output", "").lower().strip()
+            # Neither input nor output: check_arguments reports it
+            if input_output.startswith("in"):
+                self.io_dict["in"][argument] = value
+            elif input_output.startswith("out"):
+                self.io_dict["out"][argument] = value
 
         # container Specific
         self.container_path: Optional[str] = properties.get("container_path")
@@ -105,7 +119,8 @@ class BiobbObject:
         # Properties common in all BB
         self.global_properties_list: list[str] = properties.get("global_properties_list", [])
         self.chdir_sandbox: bool = properties.get("chdir_sandbox", False)
-        self.binary_path: str = properties.get("binary_path", '')
+        # The binary of each block, documented in its docstring
+        self.binary_path: str = properties.get("binary_path", self._doc_default("binary_path") if "binary_path" in self.doc_properties_dict else '')
         self.disable_logs: bool = properties.get("disable_logs", False)
         self.global_log: Optional[Logger] = properties.get("global_log", None)
         self.out_log: Optional[Logger] = None
@@ -135,8 +150,12 @@ class BiobbObject:
         self.provenance_license: Optional[str] = properties.get("provenance_license", None)
         self.provenance_path: Optional[str] = properties.get("provenance_path", None)
         self.provenance_user_host: bool = properties.get("provenance_user_host", True)
-        self.locals_var_dict: dict[str, str] = dict()
-        self.doc_arguments_dict, self.doc_properties_dict = fu.get_doc_dicts(self.__doc__)
+
+        # Properties of the block: one attribute per documented property with the default of the docstring.
+        # The properties of BiobbObject, set above, keep their defaults (the docstrings of the blocks may differ)
+        for name in self.doc_properties_dict:
+            if name not in self.__dict__:
+                setattr(self, name, properties.get(name, self._doc_default(name)))
 
         try:
             self.version = importlib.import_module(
@@ -144,6 +163,16 @@ class BiobbObject:
             ).__version__
         except Exception:
             self.version = None
+
+    def _doc_default(self, name: str) -> Any:
+        """Go from a documented property to its default value: the docstring text between the
+        parentheses as a Python literal (ie: ``("gmx")``, ``(None)``, ``([1, 2])``)."""
+        text = self.doc_properties_dict[name].get("default_value") or ""
+        try:
+            return ast.literal_eval(text.strip())
+        except (ValueError, SyntaxError):
+            raise ValueError(f"{type(self).__name__}: the default of the {name} property in the docstring is not a "
+                             f"Python literal: ({text}). Quote the strings, ie: (\"{text}\")") from None
 
     @contextmanager
     def open_logs(self) -> Iterator[None]:
@@ -188,8 +217,8 @@ class BiobbObject:
     ):
         for argument, argument_dict in self.doc_arguments_dict.items():
             fu.check_argument(
-                path=Path(self.locals_var_dict[argument])
-                if self.locals_var_dict.get(argument)
+                path=Path(self._init_arguments[argument])
+                if self._init_arguments.get(argument)
                 else None,
                 argument=argument,
                 optional=argument_dict.get("optional", False),

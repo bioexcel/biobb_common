@@ -48,20 +48,7 @@ class FolderTest(BiobbObject):
         properties: Optional[dict] = None,
         **kwargs,
     ) -> None:
-        properties = properties or {}
-
-        # Call parent class constructor
-        super().__init__(properties)
-        self.locals_var_dict = locals().copy()
-
-        # Input/Output files
-        self.io_dict = {
-            "in": {"input_folder": input_folder},
-            "out": {"output_folder": output_folder},
-        }
-
-        self.n = properties.get('n', 4)
-        self.file_prefix = properties.get('file_prefix', 'file')
+        super().__init__(**locals())
 
     def run(self) -> None:
         """Execute the :class:`FolderTest <biobb_haddock.haddock.folder_test>` object."""

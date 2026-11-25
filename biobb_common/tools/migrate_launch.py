@@ -32,6 +32,18 @@ In every Python file:
   ``self.check_properties(properties)`` and ``self.check_arguments()``. ``BiobbObject.launch()``
   calls ``check_properties()`` and ``check_arguments()`` with the logs open.
 
+And the constructors (``migrate_constructors()``), where ``BiobbObject.__init__`` builds the
+``io_dict`` from the documented arguments and sets one attribute per documented property, with the
+default of the docstring:
+
+* ``super().__init__(properties)`` becomes ``super().__init__(**locals())``, the first statement.
+* ``properties = properties or {}``, ``self.locals_var_dict = locals().copy()``,
+  ``self.properties = properties`` and the ``self.io_dict`` literal of the documented arguments are
+  removed, with the comments of their lines.
+* ``self.x = properties.get("x", default)`` is removed if ``x`` is documented with that default, and
+  ``properties.get("x", default)`` inside other statements becomes ``self.x``. The other uses of
+  ``properties`` become ``self.properties`` (the given properties with the global ones).
+
 Hidden directories and ``build`` directories are skipped. What can not be migrated is reported
 and not changed:
 
@@ -51,6 +63,12 @@ and not changed:
 * ``run()`` methods that did not call ``copy_to_host()``, if their class does not define
   ``stage_files()``: ``BiobbObject.launch()`` calls it now, so a block that writes its outputs on
   the host needs an empty ``stage_files()``.
+* Properties whose default in the code is not the one of the docstring (the line is kept: make
+  them equal), properties that are not documented or are properties of ``BiobbObject`` (kept as
+  ``self.properties.get()``), docstring defaults that are not Python literals (``(gmx)`` instead
+  of ``("gmx")``), an ``io_dict`` that is not the documented arguments (kept: leave only the
+  changes after ``super().__init__()``), statements before ``super().__init__(properties)`` and
+  classes whose docstring BiobbObject can not read (an intermediate class: remove its constructor).
 """
 import argparse
 import ast
@@ -407,6 +425,317 @@ def migrate_source(source: str) -> tuple[str, list[str]]:
     return IMPORT.sub(fix_import, migrated), manual
 
 
+MISSING = object()
+# BiobbObject.__init__ is the first statement of the migrated constructors
+SUPER_INIT = "super().__init__(**locals())"
+# Boilerplate of the constructors done by BiobbObject.__init__
+CONSTRUCTOR_BOILERPLATE = {"properties = properties or {}", "properties = properties or dict()",
+                           "self.locals_var_dict = locals().copy()", "self.locals_var_dict = locals()",
+                           "self.locals_var_dict = dict(locals())", "self.properties = properties"}
+
+
+def _biobb_object_properties() -> set[str]:
+    """The properties that BiobbObject.__init__ reads with its own default (its properties.get("name", ...)
+    calls), without binary_path: the default of binary_path is the one documented by each block."""
+    tree = ast.parse((Path(__file__).parents[1] / "generic" / "biobb_object.py").read_text())
+    init = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "__init__")
+    names = {read[0] for node in ast.walk(init) if (read := _properties_get(node))}
+    return names - {"binary_path"}
+
+
+def _properties_get(node: ast.AST, name: str = "properties") -> Optional[tuple[str, Optional[ast.expr]]]:
+    """Go from the call <name>.get("key"[, default]) to ("key", default node or None); None for other nodes."""
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get"
+            and isinstance(node.func.value, ast.Name) and node.func.value.id == name and not node.keywords
+            and 1 <= len(node.args) <= 2 and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str)):
+        return node.args[0].value, (node.args[1] if len(node.args) == 2 else None)
+    return None
+
+
+def _literal(node: Optional[ast.expr]) -> object:
+    """Go from a default of the code (a literal, dict(a=1), list()...) to its value; MISSING if it is not a literal."""
+    if node is None:
+        return None
+    try:
+        return ast.literal_eval(node)
+    except (ValueError, SyntaxError, TypeError):
+        pass
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("dict", "list", "tuple", "set"):
+        try:
+            args = [ast.literal_eval(arg) for arg in node.args]
+            keywords = {keyword.arg: ast.literal_eval(keyword.value) for keyword in node.keywords if keyword.arg}
+        except (ValueError, SyntaxError, TypeError):
+            return MISSING
+        if len(keywords) == len(node.keywords) and len(args) <= 1:
+            return {"dict": dict, "list": list, "tuple": tuple, "set": set}[node.func.id](*args, **keywords)
+    return MISSING
+
+
+def _same(a: object, b: object) -> bool:
+    """Same value and same types, also inside lists and dicts (1 is not 1.0, "True" is not True)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same(a[key], b[key]) for key in a)  # type: ignore
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))  # type: ignore
+    return a == b
+
+
+def _is_super_properties(statement: ast.stmt) -> bool:
+    """super().__init__(properties), super(Class, self).__init__(properties) or ...(properties=properties)"""
+    if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)):
+        return False
+    call = statement.value
+    if not (isinstance(call.func, ast.Attribute) and call.func.attr == "__init__" and isinstance(call.func.value, ast.Call)
+            and isinstance(call.func.value.func, ast.Name) and call.func.value.func.id == "super"):
+        return False
+    arguments = [ast.unparse(arg) for arg in call.args] + [ast.unparse(keyword) for keyword in call.keywords]
+    return arguments in (["properties"], ["properties=properties"])
+
+
+def _char_offset(line: str, byte_offset: int) -> int:
+    """Go from the byte offset of the AST to the character offset in **line**."""
+    return len(line.encode()[:byte_offset].decode(errors="ignore"))
+
+
+def _assigned_attributes(statement: ast.stmt) -> set[str]:
+    """The self.<name> attributes that **statement** assigns."""
+    targets: list[ast.expr] = []
+    for node in ast.walk(statement):
+        if isinstance(node, ast.Assign):
+            targets += node.targets
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            targets.append(node.target)
+    return {node.attr for target in targets for node in ast.walk(target)
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self"}
+
+
+def _migrate_constructor(cls: ast.ClassDef, init: ast.FunctionDef, lines: list[str], own_properties: set[str]
+                         ) -> tuple[Optional[tuple[int, int, list[str]]], list[str]]:
+    """Return the edit of the body of the constructor **init** (start and end line indexes and the new
+    lines) and the list of what has to be migrated by hand."""
+    # Deferred import: the launch() migration does not need file_utils
+    from biobb_common.tools import file_utils as fu
+    has_docstring = ast.get_docstring(init, clean=False) is not None
+    body = init.body[1:] if has_docstring else init.body
+    position = next((index for index, statement in enumerate(body) if _is_super_properties(statement)), None)
+    if position is None:
+        return None, []
+    where = f"line {init.lineno}: {cls.name}.__init__()"
+    if any(ast.unparse(statement) not in CONSTRUCTOR_BOILERPLATE for statement in body[:position]):
+        return None, [f"{where}: statements before super().__init__(properties): BiobbObject.__init__ must be the first "
+                      f"statement, called with {SUPER_INIT}"]
+    try:
+        doc_arguments, doc_properties = fu.get_doc_dicts(ast.get_docstring(cls, clean=False))
+    except Exception:
+        return None, [f"{where}: the docstring of {cls.name} has no Args, properties and Examples sections that "
+                      "BiobbObject can read: migrate the constructor by hand (an intermediate class without them: remove "
+                      "its constructor, BiobbObject builds the attributes from the docstring of each block)"]
+    # Lines shared by two statements (a = 1; b = 2) can not be removed one by one
+    statement_lines = [line for statement in body for line in range(statement.lineno, (statement.end_lineno or statement.lineno) + 1)]
+    if len(statement_lines) != len(set(statement_lines)):
+        return None, [f"{where}: several statements in one line: migrate the constructor by hand"]
+
+    manual: list[str] = []
+    inputs = {name for name, doc in doc_arguments.items() if str(doc.get("input_output", "")).lower().strip().startswith("in")}
+    outputs = {name for name, doc in doc_arguments.items() if str(doc.get("input_output", "")).lower().strip().startswith("out")}
+
+    def doc_default(name: str) -> object:
+        try:
+            return ast.literal_eval(str(doc_properties[name].get("default_value") or "").strip())
+        except (ValueError, SyntaxError, TypeError):
+            return MISSING
+
+    def documented(name: str) -> bool:
+        """A property whose attribute BiobbObject sets from the docstring of the block"""
+        return name in doc_properties and name not in own_properties
+
+    removed: set[int] = set()
+    # New text of the kept statements, by index in body
+    new_text: dict[int, list[str]] = {}
+    assigned: set[str] = set()
+    for index, statement in enumerate(body):
+        text = ast.unparse(statement)
+        if index < position or text in CONSTRUCTOR_BOILERPLATE:
+            removed.add(index)
+            continue
+        if index == position:
+            first = lines[statement.lineno - 1]
+            new_text[index] = [first[:len(first) - len(first.lstrip())] + SUPER_INIT + "\n"]
+            continue
+        target = statement.targets[0] if isinstance(statement, ast.Assign) and len(statement.targets) == 1 else (
+            statement.target if isinstance(statement, ast.AnnAssign) else None)
+        attribute = target.attr if (isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name)
+                                    and target.value.id == "self") else None
+        value = getattr(statement, "value", None)
+        if attribute == "io_dict" and isinstance(value, ast.Dict):
+            # The literal io_dict with the documented arguments: built by BiobbObject
+            literal = {ast.unparse(key): {ast.unparse(k): ast.unparse(v) for k, v in zip(group.keys, group.values) if k}
+                       for key, group in zip(value.keys, value.values) if key and isinstance(group, ast.Dict)}
+            expected = {repr(io): {repr(name): name for name in names} for io, names in (("in", inputs), ("out", outputs))}
+            # A group without files can be missing
+            if len(literal) == len(value.keys) and set(literal) <= set(expected) and \
+                    all(literal.get(io, {}) == files for io, files in expected.items()):
+                removed.add(index)
+                continue
+            manual.append(f"line {statement.lineno}: {cls.name}.io_dict is not the documented input and output arguments: "
+                          "BiobbObject builds it from the docstring, keep only the changes after super().__init__()")
+        read = _properties_get(value) if value is not None else None
+        if attribute and read and read[0] == attribute and documented(attribute) and attribute not in assigned \
+                and _same(_literal(read[1]), doc_default(attribute)) and doc_default(attribute) is not MISSING:
+            # self.x = properties.get("x", <documented default>): set by BiobbObject
+            removed.add(index)
+            continue
+        # Kept statement: properties.get("documented", <documented default>) -> self.<name>, other uses of
+        # properties -> self.properties (BiobbObject merges the global properties)
+        replacements: list[tuple[ast.AST, str]] = []
+        # The value of an assignment is read before the attribute changes, but inside an if or a loop a read
+        # can follow an assignment of the same attribute: those reads are not replaced
+        changed = assigned if isinstance(statement, (ast.Assign, ast.AnnAssign)) else assigned | _assigned_attributes(statement)
+        for node in ast.walk(statement):
+            key = _properties_get(node)
+            if not key:
+                continue
+            name, default = key
+            if documented(name):
+                code, doc = _literal(default), doc_default(name)
+                if doc is MISSING:
+                    manual.append(f"line {node.lineno}: the default of the {name} property in the docstring of {cls.name} "  # type: ignore
+                                  f"is not a Python literal: ({doc_properties[name].get('default_value')})")
+                elif code is MISSING:
+                    manual.append(f"line {node.lineno}: {cls.name} property {name}: the default of the code is not a "  # type: ignore
+                                  f"literal ({ast.unparse(default)}): if it is the documented one "  # type: ignore
+                                  f"({doc_properties[name].get('default_value')}), use self.{name}")
+                elif not _same(code, doc):
+                    manual.append(f"line {node.lineno}: {cls.name} property {name}: the default of the code "  # type: ignore
+                                  f"({ast.unparse(default) if default else None}) is not the one of the docstring "
+                                  f"({doc_properties[name].get('default_value')}), which BiobbObject uses: make them equal")
+                elif name not in changed:
+                    replacements.append((node, f"self.{name}"))
+            elif name in own_properties:
+                manual.append(f"line {node.lineno}: {cls.name} reads {name}, a property of BiobbObject, which sets "  # type: ignore
+                              f"self.{name} with its own default: use it if the default is the same")
+            else:
+                manual.append(f"line {node.lineno}: {cls.name} property {name} is not documented: kept as "  # type: ignore
+                              "self.properties.get(), document it if it is a property of the block")
+        inside = {id(child) for node, _ in replacements for child in ast.walk(node)}
+        replacements += [(node, "self.properties") for node in ast.walk(statement) if isinstance(node, ast.Name)
+                         and node.id == "properties" and isinstance(node.ctx, ast.Load) and id(node) not in inside]
+        if replacements:
+            new_text[index] = _replace(statement, lines, replacements)
+        assigned |= _assigned_attributes(statement)
+
+    # Lines of the body, from the comments that precede its first statement
+    start = body[0].lineno - 1
+    while start > 0 and (not lines[start - 1].strip() or lines[start - 1].lstrip().startswith("#")) and \
+            (not has_docstring or start - 1 >= (init.body[0].end_lineno or 0)):
+        start -= 1
+    end = body[-1].end_lineno or body[-1].lineno
+    owner: dict[int, int] = {line - 1: index for index, statement in enumerate(body)
+                             for line in range(statement.lineno, (statement.end_lineno or statement.lineno) + 1)}
+    # Comments right above super().__init__() (ie: "# Call parent class constructor") go with the old call
+    line = body[position].lineno - 2
+    dropped_comments: set[int] = set()
+    while line >= start and lines[line].lstrip().startswith("#"):
+        dropped_comments.add(line)
+        line -= 1
+    # Groups of lines without blank lines: the comments of a group whose statements are all removed are removed
+    # Lines of the new body, None for the blank lines between groups
+    new_lines: list[Optional[str]] = []
+    group: list[int] = []
+
+    def flush() -> None:
+        # A comment goes with the statements that follow it, up to the next comment or the end of the group:
+        # it is removed if all of them are removed (ie: "# Properties specific for BB" above removed reads)
+        dropped = set(dropped_comments)
+        comments: list[int] = []
+        statements: set[int] = set()
+        for line in group + [-1]:
+            if line == -1 or (line not in owner and comments and statements):
+                if statements and statements <= removed:
+                    dropped.update(comments)
+                comments, statements = [], set()
+            if line in owner:
+                statements.add(owner[line])
+            elif line != -1:
+                comments.append(line)
+        emitted: set[int] = set()
+        for line in group:
+            if line in owner:
+                index = owner[line]
+                if index in removed or index in emitted:
+                    continue
+                emitted.add(index)
+                new_lines.extend(new_text.get(index, lines[body[index].lineno - 1:body[index].end_lineno]))
+            elif line not in dropped:
+                new_lines.append(lines[line])
+        group.clear()
+
+    for line in range(start, end):
+        if lines[line].strip() or line in owner:
+            group.append(line)
+        else:
+            flush()
+            new_lines.append(None)
+    flush()
+    # One blank line at most between groups, none at the beginning and at the end
+    tidy: list[str] = []
+    for text in new_lines:
+        if text is not None:
+            tidy.append(text)
+        elif tidy and tidy[-1] != "\n":
+            tidy.append("\n")
+    while tidy and tidy[-1] == "\n":
+        tidy.pop()
+    return (start, end, tidy), manual
+
+
+def _replace(statement: ast.stmt, lines: list[str], replacements: list[tuple[ast.AST, str]]) -> list[str]:
+    """Return the lines of **statement** with the text of each node replaced."""
+    first = statement.lineno - 1
+    block = lines[first:statement.end_lineno]
+    for node, text in sorted(replacements, key=lambda item: (item[0].lineno, item[0].col_offset), reverse=True):  # type: ignore
+        start_line, end_line = node.lineno - 1 - first, node.end_lineno - 1 - first  # type: ignore
+        start = _char_offset(block[start_line], node.col_offset)  # type: ignore
+        end = _char_offset(block[end_line], node.end_col_offset)  # type: ignore
+        joined = block[start_line][:start] + text + block[end_line][end:]
+        block[start_line:end_line + 1] = [joined]
+    return block
+
+
+def migrate_constructors(source: str) -> tuple[str, list[str]]:
+    """Return **source** with the constructors of the blocks migrated, and the list of what has to be
+    migrated by hand: BiobbObject.__init__ builds the io_dict, the attributes of the documented properties and
+    self.properties, so the constructors only keep their signature, super().__init__(**locals()) and what is
+    specific to the block."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source)
+    except SyntaxError as error:
+        return source, [f"line {error.lineno}: can not be parsed: {error.msg}"] if "__init__(properties)" in source else []
+    lines = source.splitlines(keepends=True)
+    own_properties = _biobb_object_properties()
+    edits: list[tuple[int, int, list[str]]] = []
+    manual: list[str] = []
+    for cls in (node for node in ast.walk(tree) if isinstance(node, ast.ClassDef)):
+        for init in (node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"):
+            edit, messages = _migrate_constructor(cls, init, lines, own_properties)
+            manual += messages
+            if edit:
+                edits.append(edit)
+    for start, end, new_lines in sorted(edits, reverse=True):
+        lines[start:end] = new_lines
+    migrated = "".join(lines)
+    if edits:
+        try:
+            ast.parse(migrated)
+        except SyntaxError:
+            return source, manual + ["the migrated constructors can not be parsed: migrate them by hand"]
+    return migrated, manual
+
+
 def python_files(path: Path) -> list[Path]:
     """Return **path** if it is a file, or the Python files inside it, skipping hidden and build directories."""
     if not path.is_dir():
@@ -418,7 +747,8 @@ def python_files(path: Path) -> list[Path]:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Migrate building blocks: @launchlogger launch() -> run(), without the "
                                                  "restart check, the staging, the copy of the outputs, the removal of the "
-                                                 "temporary files and the return of the exit code done by BiobbObject.launch().")
+                                                 "temporary files and the return of the exit code done by BiobbObject.launch(); "
+                                                 "constructors without the io_dict and the properties built by BiobbObject.__init__.")
     parser.add_argument("paths", nargs="+", help="Python files or directories to migrate.")
     parser.add_argument("--dry-run", action="store_true", help="Only print the files that would change.")
     args = parser.parse_args(argv)
@@ -428,6 +758,8 @@ def main(argv=None) -> int:
     for file in (file for path in args.paths for file in python_files(Path(path))):
         source = file.read_text()
         migrated, manual = migrate_source(source)
+        migrated, constructor_manual = migrate_constructors(migrated)
+        manual += constructor_manual
         for message in manual:
             print(f"MANUAL {file}: {message}", file=sys.stderr)
         if migrated != source:
