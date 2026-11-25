@@ -317,15 +317,9 @@ class BiobbObject:
         other than 0 is set in ``self.return_code`` (:meth:`run_biobb` sets it to the exit code of
         the command), which :meth:`launch` returns. :meth:`launch` also copies the outputs to the
         host, removes the temporary files and checks the outputs after it, also after an early
-        ``return``."""
+        ``return``: the work on the outputs (ie: zip a topology, fix an output) is done in the
+        sandbox, on the paths given by :meth:`sandbox_file`."""
         raise NotImplementedError(f"{type(self).__name__} must implement run()")
-
-    def process_outputs(self) -> None:
-        """Work on the output files once :meth:`copy_to_host` has copied them to the host, with the
-        sandbox still there (ie: zip a topology, fix an output or build it from other files of the
-        sandbox). Called by :meth:`launch` after :meth:`run`, also when the command failed (see
-        ``self.return_code``), and before :meth:`remove_tmp_files`. By default it does nothing:
-        blocks override it when needed."""
 
     @final
     def launch(self) -> int:
@@ -345,11 +339,10 @@ class BiobbObject:
         5. :meth:`stage_files` copies the input files to the sandbox.
         6. :meth:`run` executes the tool wrapped by the block.
         7. :meth:`copy_to_host` copies the output files from the sandbox to the host.
-        8. :meth:`process_outputs` works on the output files on the host.
-        9. :meth:`remove_tmp_files` removes the sandbox and the temporary files.
-        10. :meth:`check_arguments` warns about the output files that do not exist.
+        8. :meth:`remove_tmp_files` removes the sandbox and the temporary files.
+        9. :meth:`check_arguments` warns about the output files that do not exist.
 
-        If one of the steps 4 to 8 raises an exception, the outputs are not copied and the
+        If one of the steps 4 to 7 raises an exception, the outputs are not copied and the
         temporary files are kept for debugging: they are listed in the log and the exception is
         raised again. The logs are closed at the end, also if any of the steps raises an exception.
 
@@ -366,7 +359,6 @@ class BiobbObject:
                     self.stage_files()
                     self.run()
                     self.copy_to_host()
-                    self.process_outputs()
                 except BaseException:
                     kept = [str(path) for path in self.tmp_files if path and Path(path).exists()]
                     if kept:
@@ -577,6 +569,28 @@ class BiobbObject:
                     fu.log(f"Coping file to host: {sandbox_file_path} --> {dest_path}", self.out_log, self.global_log)
                     shutil.copy2(sandbox_file_path, dest_path)
 
+    def sandbox_file(self, file_ref: str) -> Optional[str]:
+        """Return the path on the host of the input or output file **file_ref** of the block once it
+        is staged, for the Python code of :meth:`run` (the paths of ``self.stage_io_dict`` are the
+        ones of the command: inside the container, or file names with the chdir_sandbox property).
+        An output written there is copied to the host by :meth:`copy_to_host`. It is the path of
+        ``self.io_dict`` if the sandbox is disabled or the block does not stage its files, and None
+        for an optional file that was not given.
+
+        Raises:
+            KeyError: **file_ref** is not a file of the block.
+        """
+        if file_ref not in self.io_dict.get("in", {}) and file_ref not in self.io_dict.get("out", {}):
+            raise KeyError(f"{file_ref} is not an input or output file of {type(self).__name__}")
+        io = "out" if file_ref in self.io_dict.get("out", {}) else "in"
+        staged = self.stage_io_dict.get(io, {}).get(file_ref)
+        unique_dir = self.stage_io_dict.get("unique_dir")
+        if not staged or self.disable_sandbox or not unique_dir:
+            # Not staged: optional file not given or block without sandbox
+            path = staged or self.io_dict[io][file_ref]
+            return str(path) if path else None
+        return str(Path(unique_dir).joinpath(Path(staged).name))
+
     def create_tmp_file(self, extension: str) -> None:
         """Create a temporary file in the unique directory. These files are
         removed when self.remove_tmp_files is called."""
@@ -594,7 +608,7 @@ class BiobbObject:
     def remove_tmp_files(self):
         """Remove the files of self.tmp_files (the sandbox and the temporary files of the block)
         unless the remove_tmp property is False. Called by :meth:`launch` after
-        :meth:`process_outputs`: blocks add their temporary files to self.tmp_files and do not call it."""
+        :meth:`copy_to_host`: blocks add their temporary files to self.tmp_files and do not call it."""
         # Make sure current directory is not in the tmp_files list
         if str(os.getcwd()) in self.tmp_files:
             self.tmp_files.remove(str(os.getcwd()))

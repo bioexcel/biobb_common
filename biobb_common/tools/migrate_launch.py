@@ -2,8 +2,8 @@
 ``launch()`` method decorated with ``@launchlogger`` that started by checking the restart and
 staging the files and ended by copying the outputs to the host and removing the temporary files.
 Blocks now implement ``run()`` and ``BiobbObject.launch()`` opens the logs, calls
-``check_restart()``, ``prepare()``, ``stage_files()``, ``run()``, ``copy_to_host()``,
-``process_outputs()`` and ``remove_tmp_files()``, checks the outputs, returns
+``check_restart()``, ``prepare()``, ``stage_files()``, ``run()``, ``copy_to_host()`` and
+``remove_tmp_files()``, checks the outputs, returns
 ``self.return_code`` and records the provenance of the execution.
 
 Usage::
@@ -41,9 +41,10 @@ and not changed:
   file: move them to a ``prepare()`` method.
 * Statements before ``check_restart()``: move them to ``prepare()``, or leave them in
   ``run()`` if they can be executed after the files are staged.
-* Statements after ``copy_to_host()`` that work on the outputs (ie: zip the topology): move them
-  to a ``process_outputs()`` method, which ``BiobbObject.launch()`` calls after copying the
-  outputs to the host and before removing the temporary files. The end of ``run()`` is not changed.
+* Statements after ``copy_to_host()`` that work on the outputs (ie: zip the topology): do that
+  work in the sandbox before the end of ``run()``, on the paths given by
+  ``self.sandbox_file(<file_ref>)``, so ``BiobbObject.launch()`` copies the result to the host.
+  The end of ``run()`` is not changed.
 * ``copy_to_host()`` or ``remove_tmp_files()`` called inside an ``if``, a loop or another statement,
   more than once or in another order.
 * Other values returned by ``run()``: set ``self.return_code`` and return without a value.
@@ -185,12 +186,12 @@ def _tail_edits(method: ast.FunctionDef, lines: list[str], start: int, where: st
     if others:
         if any(isinstance(statement, ast.Expr) and (_self_call(statement.value, "copy_to_host") or _self_call(statement.value, "remove_tmp_files"))
                for statement in body[:suffix_start]):
-            return [], [f"{where}: statements after copy_to_host(): move them to a process_outputs() method, which "
-                        "BiobbObject.launch() calls after copying the outputs to the host and before removing the temporary "
-                        "files, then remove the end of the method (copy_to_host(), remove_tmp_files(), check_arguments() and return)"], False
+            return [], [f"{where}: statements after copy_to_host(): do that work in the sandbox before copy_to_host(), on the "
+                        "paths given by self.sandbox_file(<file_ref>), so BiobbObject.launch() copies the result to the host, then "
+                        "remove the end of the method (copy_to_host(), remove_tmp_files(), check_arguments() and return)"], False
         return [], [f"{where}: copy_to_host() or remove_tmp_files() is called inside an if, a loop or another statement: "
-                    "BiobbObject.launch() calls them after run(). Move what is done after the copy to a process_outputs() "
-                    "method or override copy_to_host()"], False
+                    "BiobbObject.launch() calls them after run(). Do what is done after the copy in the sandbox, on the paths "
+                    "given by self.sandbox_file(<file_ref>), or override copy_to_host()"], False
     if not removed:
         return [], [], False
     if len(copies) > 1 or len(removals) > 1 or (copies and removals and suffix.index(removals[0]) < suffix.index(copies[0])):

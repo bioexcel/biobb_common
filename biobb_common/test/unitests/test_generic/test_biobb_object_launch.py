@@ -1,7 +1,7 @@
 # type: ignore
 """Tests of the execution of the blocks: BiobbObject.launch(), inside open_logs() and tracker.track():
 check_properties() -> check_arguments() -> check_restart() -> prepare() -> stage_files() -> run() ->
-copy_to_host() -> process_outputs() -> remove_tmp_files() -> check_arguments(output_files_created=True)."""
+copy_to_host() -> remove_tmp_files() -> check_arguments(output_files_created=True)."""
 import os
 import subprocess
 import sys
@@ -68,12 +68,6 @@ class StepsFolderTest(FolderTest):
         self.steps.append("copy_to_host")
         super().copy_to_host()
 
-    def process_outputs(self) -> None:
-        self.steps.append("process_outputs")
-        # The outputs are on the host and the sandbox is still there
-        self.outputs_in_process_outputs = os.listdir(self.io_dict["out"]["output_folder"])
-        self.sandbox_in_process_outputs = os.path.isdir(self.stage_io_dict["unique_dir"])
-
     def remove_tmp_files(self) -> None:
         self.steps.append("remove_tmp_files")
         super().remove_tmp_files()
@@ -132,11 +126,11 @@ class EarlyReturnFolderTest(StepsFolderTest):
         raise AssertionError("not reached")
 
 
-class FailingProcessOutputsFolderTest(FolderTest):
+class FailingCopyFolderTest(FolderTest):
     __doc__ = FolderTest.__doc__
 
-    def process_outputs(self) -> None:
-        raise RuntimeError("Can not process the outputs")
+    def copy_to_host(self) -> None:
+        raise RuntimeError("Can not copy the outputs")
 
 
 def set_return_code_7(self) -> None:
@@ -184,21 +178,18 @@ class TestBiobbObjectLaunch():
         properties = {**self.properties, "remove_tmp": True, "sandbox_path": str(tmp_path)}
         block = StepsFolderTest(properties=properties, input_folder=self.paths["input_folder"], output_folder=str(tmp_path / "output_folder"))
         assert block.launch() == 0
-        assert block.steps == ["check_restart", "prepare", "stage_files", "run", "copy_to_host", "process_outputs",
-                               "remove_tmp_files", "check_outputs"]
+        assert block.steps == ["check_restart", "prepare", "stage_files", "run", "copy_to_host", "remove_tmp_files", "check_outputs"]
         assert block.prepared_with_logs and block.staged_in_run
-        # process_outputs() gets the outputs on the host and the sandbox, which is removed after it
-        assert "new_1.txt" in block.outputs_in_process_outputs and block.sandbox_in_process_outputs
-        assert not list(tmp_path.glob("sandbox_*"))
+        assert (tmp_path / "output_folder" / "new_1.txt").is_file() and not list(tmp_path.glob("sandbox_*"))
         # The outputs are checked without raising
         assert block.output_check_raises is False
 
     def test_launch_returns_the_return_code(self, tmp_path):
-        """The command failed: the outputs are copied and processed and the temporary files removed, as when it succeeds."""
+        """The command failed: the outputs are copied and the temporary files removed, as when it succeeds."""
         properties = {**self.properties, "remove_tmp": True, "sandbox_path": str(tmp_path)}
         block = ExitCodeFolderTest(properties=properties, input_folder=self.paths["input_folder"], output_folder=str(tmp_path / "output_folder"))
         assert block.launch() == 2
-        assert block.steps[-4:] == ["copy_to_host", "process_outputs", "remove_tmp_files", "check_outputs"]
+        assert block.steps[-3:] == ["copy_to_host", "remove_tmp_files", "check_outputs"]
         assert not list(tmp_path.glob("sandbox_*"))
 
     def test_early_return(self, tmp_path):
@@ -206,12 +197,11 @@ class TestBiobbObjectLaunch():
         properties = {**self.properties, "remove_tmp": True, "sandbox_path": str(tmp_path)}
         block = EarlyReturnFolderTest(properties=properties, input_folder=self.paths["input_folder"], output_folder=str(tmp_path / "output_folder"))
         assert block.launch() == 0
-        assert block.steps == ["check_restart", "prepare", "stage_files", "run", "copy_to_host", "process_outputs",
-                               "remove_tmp_files", "check_outputs"]
+        assert block.steps == ["check_restart", "prepare", "stage_files", "run", "copy_to_host", "remove_tmp_files", "check_outputs"]
         assert (tmp_path / "output_folder").is_dir() and not list(tmp_path.glob("sandbox_*"))
 
     @pytest.mark.parametrize("block_class, error", [(FailingFolderTest, "Something went wrong"),
-                                                    (FailingProcessOutputsFolderTest, "Can not process the outputs")])
+                                                    (FailingCopyFolderTest, "Can not copy the outputs")])
     def test_failure_keeps_the_temporary_files(self, tmp_path, block_class, error):
         """The exception is raised again, the temporary files are kept and listed in the log and the outputs of a failed run() are not copied."""
         properties = {**self.properties, "remove_tmp": True, "path": str(tmp_path / "step"), "sandbox_path": str(tmp_path)}
@@ -220,7 +210,33 @@ class TestBiobbObjectLaunch():
             block.launch()
         sandbox, = tmp_path.glob("sandbox_*")
         assert f"Temporary files kept after the error: {sandbox}" in "".join(p.read_text() for p in (tmp_path / "step").glob("*log*.out"))
-        assert (tmp_path / "output_folder").exists() == (block_class is FailingProcessOutputsFolderTest)
+        assert not (tmp_path / "output_folder").exists()
+
+    @pytest.mark.parametrize("properties", [{}, {"chdir_sandbox": True}, {"container_path": "docker"}])
+    def test_sandbox_file(self, tmp_path, properties):
+        """The path on the host of a staged file, whatever path the command uses."""
+        block = FolderTest(properties={**self.properties, **properties, "sandbox_path": str(tmp_path)},
+                           input_folder=self.paths["input_folder"], output_folder=str(tmp_path / "output_folder"))
+        block.stage_files()
+        sandbox = Path(block.stage_io_dict["unique_dir"])
+        assert block.sandbox_file("output_folder") == str(sandbox / "output_folder")
+        assert block.sandbox_file("input_folder") == str(sandbox / Path(self.paths["input_folder"]).name)
+        assert Path(block.sandbox_file("input_folder")).is_dir()
+
+    def test_sandbox_file_without_sandbox(self, tmp_path):
+        """The paths of io_dict: sandbox disabled, block without sandbox, optional files not given and unknown files."""
+        paths = {"input_folder": self.paths["input_folder"], "output_folder": str(tmp_path / "output_folder")}
+        block = FolderTest(properties={**self.properties, "disable_sandbox": True}, **paths)
+        block.stage_files()
+        assert block.sandbox_file("output_folder") == paths["output_folder"]
+        block = NoSandboxFolderTest(properties=self.properties, **paths)
+        block.stage_files()
+        assert block.sandbox_file("input_folder") == paths["input_folder"]
+        block = FolderTest(properties={**self.properties, "sandbox_path": str(tmp_path)}, output_folder=paths["output_folder"])
+        block.stage_files()
+        assert block.sandbox_file("input_folder") is None
+        with pytest.raises(KeyError, match="output_file is not an input or output file of FolderTest"):
+            block.sandbox_file("output_file")
 
     def test_missing_outputs_warn(self, tmp_path):
         properties = {**self.properties, "sandbox_path": str(tmp_path / "sandboxes")}
@@ -553,7 +569,7 @@ def test_migrate_source_end_of_run_reports_what_it_can_not_migrate():
     # Work on the outputs after the copy: the end of run() is not changed
     work = RUN_BLOCK.format(body=command + TAIL.replace("        # Remove temporary file(s)\n", "        zip_top(self.io_dict['out']['output_top_zip_path'])\n"))
     migrated, manual = migrate_source(work)
-    assert migrated == work and len(manual) == 1 and "statements after copy_to_host(): move them to a process_outputs() method" in manual[0]
+    assert migrated == work and len(manual) == 1 and "statements after copy_to_host(): do that work in the sandbox before copy_to_host()" in manual[0]
     # And after the removal of the temporary files
     work = RUN_BLOCK.format(body=command + TAIL.replace("        # Check output arguments\n", "        process_summary(self.io_dict['out'])\n"))
     assert migrate_source(work) == (work, [manual[0]])

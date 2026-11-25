@@ -487,7 +487,7 @@ which blocks do not override, executes it:
 2. Inside the ``provenance.tracker.track()`` context it executes the steps of the block: ``check_properties()``,
    ``check_arguments()``, ``check_restart()``, which skips the execution if the ``restart`` property is set
    and the output files exist, ``prepare()``, ``stage_files()``, ``run()``, ``copy_to_host()``,
-   ``process_outputs()``, ``remove_tmp_files()`` and the check of the output files. Without provenance the
+   ``remove_tmp_files()`` and the check of the output files. Without provenance the
    context does nothing. With it, it records the start and end times, the exit code (``self.return_code``,
    which ``launch()`` returns) or the exception and, after the execution, builds
    a ``BlockRecord`` from the attributes of the block (``io_dict``, documented properties, ``cmd``,
