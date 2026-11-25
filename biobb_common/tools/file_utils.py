@@ -851,13 +851,3 @@ def change_dir(destination):
         yield
     finally:
         os.chdir(cwd)
-
-
-def __getattr__(name: str):
-    # Clear error for the building blocks that still use the removed decorator
-    if name == "launchlogger":
-        raise ImportError("launchlogger was removed from biobb_common: remove the decorator, rename the launch() method of the "
-                          "building block to run() and remove its calls to check_restart() and stage_files(). BiobbObject.launch() "
-                          "opens the logs, checks the restart, stages the files, calls run() and records the provenance. "
-                          "Migrate a package with: python -m biobb_common.tools.migrate_launch <package_dir>")
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

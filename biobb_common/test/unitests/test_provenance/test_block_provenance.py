@@ -25,7 +25,7 @@ from biobb_common.tools import test_fixtures as fx
 class FailingFolderTest(FolderTest):
     __doc__ = FolderTest.__doc__
 
-    def run(self) -> int:
+    def run(self) -> None:
         raise RuntimeError("Something went wrong")
 
 
@@ -33,12 +33,9 @@ class MdpFolderTest(FolderTest):
     """FolderTest generating a GROMACS mdp file in its sandbox, like grompp."""
     __doc__ = FolderTest.__doc__
 
-    def run(self) -> int:
+    def run(self) -> None:
         self.output_mdp_path, = self.write_parameter_files(self.stage_io_dict["unique_dir"])
         os.makedirs(self.stage_io_dict["out"]["output_folder"], exist_ok=True)
-        self.copy_to_host()
-        self.remove_tmp_files()
-        return 0
 
     def write_parameter_files(self, directory: str) -> list[str]:
         path = Path(directory) / "grompp.mdp"

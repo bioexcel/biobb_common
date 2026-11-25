@@ -145,15 +145,6 @@ class BiobbObject:
         except Exception:
             self.version = None
 
-
-    def __init_subclass__(cls, **kwargs) -> None:
-        super().__init_subclass__(**kwargs)
-        if "launch" in cls.__dict__:
-            raise TypeError(f"{cls.__name__} overrides launch(): rename it to run() and remove the @launchlogger decorator and "
-                            "the calls to check_restart() and stage_files(). BiobbObject.launch() opens the logs, checks the "
-                            "restart, stages the files, calls run() and records the provenance of the execution. "
-                            "Migrate a package with: python -m biobb_common.tools.migrate_launch <package_dir>")
-
     @contextmanager
     def open_logs(self) -> Iterator[None]:
         """Create the step directory and the out_log and err_log (no logs with the disable_logs
@@ -320,15 +311,25 @@ class BiobbObject:
                     # Default IN files in GMXLIB path like gmx_solvate -> input_solvent_gro_path (spc216.gro)
                     self.stage_io_dict[io][file_ref] = file_path.name
 
-    def run(self) -> int:
-        """Execute the tool wrapped by the building block and return its exit code (0 if it finished
-        correctly). Implemented by every block and called by :meth:`launch` with the logs open and
-        the files staged: :meth:`check_restart` and :meth:`stage_files` are not called here."""
+    def run(self) -> None:
+        """Execute the tool wrapped by the building block. Implemented by every block and called by
+        :meth:`launch` with the logs open and the files staged. It returns nothing: an exit code
+        other than 0 is set in ``self.return_code`` (:meth:`run_biobb` sets it to the exit code of
+        the command), which :meth:`launch` returns. :meth:`launch` also copies the outputs to the
+        host, removes the temporary files and checks the outputs after it, also after an early
+        ``return``."""
         raise NotImplementedError(f"{type(self).__name__} must implement run()")
-    
+
+    def process_outputs(self) -> None:
+        """Work on the output files once :meth:`copy_to_host` has copied them to the host, with the
+        sandbox still there (ie: zip a topology, fix an output or build it from other files of the
+        sandbox). Called by :meth:`launch` after :meth:`run`, also when the command failed (see
+        ``self.return_code``), and before :meth:`remove_tmp_files`. By default it does nothing:
+        blocks override it when needed."""
+
     @final
     def launch(self) -> int:
-        """Execute the building block. Blocks implement :meth:`run` and can not override this method.
+        """Execute the building block. Blocks implement :meth:`run` and do not override this method.
         With the logs open (:meth:`open_logs`) and inside :func:`provenance.tracker.track`, which
         writes the RO-Crate of the execution if the provenance is enabled (provenance property or
         workflow_provenance):
@@ -343,20 +344,38 @@ class BiobbObject:
            block stages with its inputs.
         5. :meth:`stage_files` copies the input files to the sandbox.
         6. :meth:`run` executes the tool wrapped by the block.
+        7. :meth:`copy_to_host` copies the output files from the sandbox to the host.
+        8. :meth:`process_outputs` works on the output files on the host.
+        9. :meth:`remove_tmp_files` removes the sandbox and the temporary files.
+        10. :meth:`check_arguments` warns about the output files that do not exist.
 
-        The logs are closed at the end, also if any of the steps raises an exception.
+        If one of the steps 4 to 8 raises an exception, the outputs are not copied and the
+        temporary files are kept for debugging: they are listed in the log and the exception is
+        raised again. The logs are closed at the end, also if any of the steps raises an exception.
 
         Returns:
-            int: Value returned by :meth:`run`, 0 if the execution is skipped by the restart property.
+            int: ``self.return_code``, the exit code of the block. 0 if the execution is skipped by
+            the restart property.
         """
         with self.open_logs(), tracker.track(self) as execution:
             self.check_properties()
             self.check_arguments()
             if not self.check_restart():
-                self.prepare()
-                self.stage_files()
-                # The provenance records the value returned by the block
-                execution.return_value = self.run()
+                try:
+                    self.prepare()
+                    self.stage_files()
+                    self.run()
+                    self.copy_to_host()
+                    self.process_outputs()
+                except BaseException:
+                    kept = [str(path) for path in self.tmp_files if path and Path(path).exists()]
+                    if kept:
+                        fu.log(f"Temporary files kept after the error: {', '.join(kept)}", self.out_log, self.global_log)
+                    raise
+                self.remove_tmp_files()
+                self.check_arguments(output_files_created=True, raise_exception=False)
+                # The provenance records the exit code of the block
+                execution.return_value = self.return_code
             return execution.return_value
 
     def create_cmd_line(self) -> None:
@@ -533,7 +552,8 @@ class BiobbObject:
         self.execute_command()
 
     def copy_to_host(self):
-        """Copy output files from the sandbox to the host system (from stage to out)."""
+        """Copy output files from the sandbox to the host system (from stage to out). Called by
+        :meth:`launch` after :meth:`run`: blocks do not call it."""
         for file_ref, file_path in self.stage_io_dict["out"].items():
             dest_path = Path(self.io_dict["out"][file_ref])
 
@@ -572,6 +592,9 @@ class BiobbObject:
         return tmp_dir
 
     def remove_tmp_files(self):
+        """Remove the files of self.tmp_files (the sandbox and the temporary files of the block)
+        unless the remove_tmp property is False. Called by :meth:`launch` after
+        :meth:`process_outputs`: blocks add their temporary files to self.tmp_files and do not call it."""
         # Make sure current directory is not in the tmp_files list
         if str(os.getcwd()) in self.tmp_files:
             self.tmp_files.remove(str(os.getcwd()))

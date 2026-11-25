@@ -63,7 +63,7 @@ class FolderTest(BiobbObject):
         self.n = properties.get('n', 4)
         self.file_prefix = properties.get('file_prefix', 'file')
 
-    def run(self) -> int:
+    def run(self) -> None:
         """Execute the :class:`FolderTest <biobb_haddock.haddock.folder_test>` object."""
         sandbox_output_folder = self.stage_io_dict["out"]["output_folder"]
         os.makedirs(sandbox_output_folder, exist_ok=True)
@@ -80,13 +80,6 @@ class FolderTest(BiobbObject):
             with open(f'{sandbox_output_folder}/{self.file_prefix}_{i}.txt', 'w') as f:
                 f.write(f"This is file number {i}")
         fu.log('Directory contents: ' + str(os.listdir(sandbox_output_folder)), self.out_log, self.global_log)
-        # Copy files to host
-        self.copy_to_host()
-
-        # Remove temporal files
-        self.remove_tmp_files()
-        # self.check_arguments(output_files_created=True, raise_exception=False)
-        return self.return_code
 
 
 def folder_test(output_folder: str, input_folder: Optional[str] = None, properties: Optional[dict] = None, **kwargs) -> int:

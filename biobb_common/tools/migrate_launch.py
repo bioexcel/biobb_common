@@ -1,8 +1,10 @@
 """Migrate building blocks written for biobb_common 5.3 and older, where every block had a
 ``launch()`` method decorated with ``@launchlogger`` that started by checking the restart and
-staging the files. Blocks now implement ``run()`` and ``BiobbObject.launch()`` opens the logs,
-calls ``check_restart()``, ``prepare()``, ``stage_files()`` and ``run()`` and records
-the provenance of the execution.
+staging the files and ended by copying the outputs to the host and removing the temporary files.
+Blocks now implement ``run()`` and ``BiobbObject.launch()`` opens the logs, calls
+``check_restart()``, ``prepare()``, ``stage_files()``, ``run()``, ``copy_to_host()``,
+``process_outputs()`` and ``remove_tmp_files()``, checks the outputs, returns
+``self.return_code`` and records the provenance of the execution.
 
 Usage::
 
@@ -15,6 +17,12 @@ In every Python file:
 * The steps executed by ``BiobbObject.launch()`` are removed from the beginning of ``run()``:
   ``self.check_data_params(self.out_log, self.err_log)``, ``if self.check_restart(): return 0``
   and ``self.stage_files()``.
+* And from the end of ``run()``, with the comments right above them: ``self.copy_to_host()``,
+  ``self.remove_tmp_files()``, ``self.check_arguments(output_files_created=True,
+  raise_exception=False)`` and ``return self.return_code`` (or ``return 0`` if the method executes
+  no command). The temporary files added to ``self.tmp_files`` between them stay in ``run()``.
+* ``run()`` returns nothing: the early returns of ``self.return_code`` (or ``0``) become ``return``,
+  and ``-> int`` becomes ``-> None``.
 * ``check_data_params(self, out_log, err_log)`` is renamed to ``prepare(self)``, which
   ``BiobbObject.launch()`` calls after the restart check: its arguments become ``self.out_log``
   and ``self.err_log``.
@@ -33,6 +41,15 @@ and not changed:
   file: move them to a ``prepare()`` method.
 * Statements before ``check_restart()``: move them to ``prepare()``, or leave them in
   ``run()`` if they can be executed after the files are staged.
+* Statements after ``copy_to_host()`` that work on the outputs (ie: zip the topology): move them
+  to a ``process_outputs()`` method, which ``BiobbObject.launch()`` calls after copying the
+  outputs to the host and before removing the temporary files. The end of ``run()`` is not changed.
+* ``copy_to_host()`` or ``remove_tmp_files()`` called inside an ``if``, a loop or another statement,
+  more than once or in another order.
+* Other values returned by ``run()``: set ``self.return_code`` and return without a value.
+* ``run()`` methods that did not call ``copy_to_host()``, if their class does not define
+  ``stage_files()``: ``BiobbObject.launch()`` calls it now, so a block that writes its outputs on
+  the host needs an empty ``stage_files()``.
 """
 import argparse
 import ast
@@ -40,10 +57,12 @@ import re
 import sys
 import warnings
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 IMPORT = re.compile(r"^from biobb_common\.tools\.file_utils import (?P<names>[^(\n]+)\n", re.MULTILINE)
 SKIPPED_DIRECTORIES = {"build", "dist", "__pycache__"}
+# Attributes and methods of BiobbObject that tell a run() method of a building block
+BLOCK_ATTRIBUTES = {"copy_to_host", "remove_tmp_files", "run_biobb", "execute_command", "return_code", "stage_io_dict", "io_dict"}
 EMPTY_STAGE_FILES = ('{indent}def stage_files(self) -> None:\n'
                      '{indent}    """The block does not use the sandbox: there are no files to stage."""\n'
                      '\n')
@@ -89,6 +108,120 @@ def _is_constructor_check(statement: ast.stmt) -> bool:
     arguments = [ast.unparse(arg) for arg in statement.value.args]
     return ((_self_call(statement.value, "check_init") or _self_call(statement.value, "check_properties")) and arguments == ["properties"]
             or _self_call(statement.value, "check_arguments") and not arguments)
+
+
+def _walk(node: ast.AST) -> Iterator[ast.AST]:
+    """ast.walk of the nodes inside **node** that are not inside a nested function, lambda or class."""
+    stack = list(ast.iter_child_nodes(node))
+    while stack:
+        child = stack.pop()
+        yield child
+        if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            stack.extend(ast.iter_child_nodes(child))
+
+
+def _is_tmp_files(statement: ast.stmt) -> bool:
+    """self.tmp_files.append(...), self.tmp_files.extend(...), self.tmp_files += ..., or an if or a for
+    that only contains them: they stay in run(), BiobbObject.launch() removes the files after it."""
+    if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call) and isinstance(statement.value.func, ast.Attribute):
+        return statement.value.func.attr in ("append", "extend") and ast.unparse(statement.value.func.value) == "self.tmp_files"
+    if isinstance(statement, ast.AugAssign):
+        return ast.unparse(statement.target) == "self.tmp_files"
+    if isinstance(statement, (ast.If, ast.For)):
+        return all(_is_tmp_files(child) for child in statement.body + statement.orelse)
+    return False
+
+
+def _is_output_check(statement: ast.stmt) -> bool:
+    """self.check_arguments(output_files_created=True, raise_exception=False)"""
+    if not (isinstance(statement, ast.Expr) and _self_call(statement.value, "check_arguments")) or statement.value.args:  # type: ignore
+        return False
+    keywords = {keyword.arg: keyword.value for keyword in statement.value.keywords}  # type: ignore
+    return (set(keywords) == {"output_files_created", "raise_exception"}
+            and all(isinstance(value, ast.Constant) for value in keywords.values())
+            and keywords["output_files_created"].value is True and keywords["raise_exception"].value is False)  # type: ignore
+
+
+def _returns_exit_code(statement: ast.Return, method: ast.FunctionDef) -> bool:
+    """return, return self.return_code, or return 0 in a method that executes no command: the
+    value that BiobbObject.launch() returns (self.return_code)."""
+    value = statement.value
+    if value is None or isinstance(value, ast.Constant) and value.value is None:
+        return True
+    if ast.unparse(value) == "self.return_code":
+        return True
+    return (isinstance(value, ast.Constant) and value.value == 0 and type(value.value) is int
+            and not _calls(method, "run_biobb") and not _calls(method, "execute_command"))
+
+
+def _is_block_run(cls: ast.ClassDef, method: ast.FunctionDef) -> bool:
+    """Return True if **method** is the run() of a building block: its class inherits from BiobbObject,
+    or the method uses the attributes or methods of BiobbObject that a block uses in run()."""
+    if any(ast.unparse(base).endswith("BiobbObject") for base in cls.bases):
+        return True
+    return any(isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "self"
+               and node.attr in BLOCK_ATTRIBUTES for node in _walk(method))
+
+
+def _tail_edits(method: ast.FunctionDef, lines: list[str], start: int, where: str) -> tuple[list[tuple[int, int, list[str]]], list[str], bool]:
+    """Return the edits that remove the end of **method** executed by BiobbObject.launch()
+    (copy_to_host(), remove_tmp_files(), the check of the outputs and the return of the exit code),
+    the list of what has to be migrated by hand, and whether copy_to_host() was removed. **start** is
+    the first line (index) that the edits can change."""
+    body = method.body[1:] if ast.get_docstring(method, clean=False) is not None else method.body
+    # The statements at the end of the method that BiobbObject.launch() executes now, and the
+    # temporary files added to the list between them
+    suffix_start = len(body)
+    while suffix_start and (_self_call(getattr(body[suffix_start - 1], "value", None), "copy_to_host")  # type: ignore
+                            or _self_call(getattr(body[suffix_start - 1], "value", None), "remove_tmp_files")  # type: ignore
+                            or _is_output_check(body[suffix_start - 1]) or _is_tmp_files(body[suffix_start - 1])
+                            or (suffix_start == len(body) and isinstance(body[-1], ast.Return))):
+        suffix_start -= 1
+    suffix = body[suffix_start:]
+    removed = [statement for statement in suffix if not _is_tmp_files(statement)]
+    copies = [statement for statement in suffix if isinstance(statement, ast.Expr) and _self_call(statement.value, "copy_to_host")]
+    removals = [statement for statement in suffix if isinstance(statement, ast.Expr) and _self_call(statement.value, "remove_tmp_files")]
+    others = _calls(method, "copy_to_host") + _calls(method, "remove_tmp_files") - len(copies) - len(removals)
+    if others:
+        if any(isinstance(statement, ast.Expr) and (_self_call(statement.value, "copy_to_host") or _self_call(statement.value, "remove_tmp_files"))
+               for statement in body[:suffix_start]):
+            return [], [f"{where}: statements after copy_to_host(): move them to a process_outputs() method, which "
+                        "BiobbObject.launch() calls after copying the outputs to the host and before removing the temporary "
+                        "files, then remove the end of the method (copy_to_host(), remove_tmp_files(), check_arguments() and return)"], False
+        return [], [f"{where}: copy_to_host() or remove_tmp_files() is called inside an if, a loop or another statement: "
+                    "BiobbObject.launch() calls them after run(). Move what is done after the copy to a process_outputs() "
+                    "method or override copy_to_host()"], False
+    if not removed:
+        return [], [], False
+    if len(copies) > 1 or len(removals) > 1 or (copies and removals and suffix.index(removals[0]) < suffix.index(copies[0])):
+        return [], [f"{where}: copy_to_host() and remove_tmp_files() are called more than once or in another order: "
+                    "BiobbObject.launch() calls them after run(), in this order"], False
+    if isinstance(body[-1], ast.Return) and not _returns_exit_code(body[-1], method):
+        return [], [f"{where}: run() returns {ast.unparse(body[-1].value)}: set self.return_code instead, which "  # type: ignore
+                    "BiobbObject.launch() returns, then remove the end of the method (copy_to_host(), remove_tmp_files(), "
+                    "check_arguments() and return)"], False
+
+    # Region from the end of the statement before the removed ones to the end of the method
+    previous = [statement for statement in body[:suffix_start] if (statement.end_lineno or statement.lineno) > start]
+    region_start = max(start, (previous[-1].end_lineno or previous[-1].lineno) if previous else start)
+    region_end = body[-1].end_lineno or body[-1].lineno
+    # Lines removed: the statements and the comments right above them
+    deleted: set[int] = set()
+    for statement in removed:
+        first = statement.lineno - 1
+        while first - 1 >= region_start and lines[first - 1].lstrip().startswith("#"):
+            first -= 1
+        deleted.update(range(first, statement.end_lineno or statement.lineno))
+    kept: list[str] = []
+    for index in range(region_start, region_end):
+        if index in deleted or (not lines[index].strip() and kept and not kept[-1].strip()):
+            continue
+        kept.append(lines[index] if lines[index].strip() else "\n")
+    while kept and not kept[-1].strip():
+        kept.pop()
+    if not any(line.strip() for line in kept):
+        kept = []
+    return [(region_start, region_end, kept)], [], bool(copies)
 
 
 def _setup_statements(method: ast.FunctionDef) -> tuple[list[ast.stmt], Optional[ast.stmt], Optional[ast.stmt]]:
@@ -165,10 +298,12 @@ def migrate_source(source: str) -> tuple[str, list[str]]:
             where = f"line {method.lineno}: {cls.name}.{method.name}()"
             first_line = min([method.lineno] + [decorator.lineno for decorator in method.decorator_list]) - 1
             method_edits: list[tuple[int, int, list[str]]] = []
+            # Lines of the method changed in place: the definition and the early returns
+            changed_lines: dict[int, str] = {}
             if old_launch:
                 # Remove the decorator and rename the method
                 method_edits += [(decorator.lineno - 1, decorator.end_lineno or decorator.lineno, []) for decorator in decorators]
-                method_edits.append((method.lineno - 1, method.lineno, [lines[method.lineno - 1].replace("def launch(", "def run(", 1)]))
+                changed_lines[method.lineno - 1] = lines[method.lineno - 1].replace("def launch(", "def run(", 1)
 
             setup, restart, stage = _setup_statements(method)
             # Calls in the method and in the other methods of the class
@@ -192,6 +327,9 @@ def migrate_source(source: str) -> tuple[str, list[str]]:
                 # The block never staged its files
                 add_empty_stage = not any(isinstance(node, ast.FunctionDef) and node.name == "stage_files" for node in cls.body)
 
+            # First line of the body that the edits of its end can change
+            docstring = method.body[0] if ast.get_docstring(method, clean=False) is not None else None
+            body_start = (docstring.end_lineno or docstring.lineno) if docstring else (method.body[0].lineno - 1)
             if setup:
                 # Remove from the first comment that precedes the setup statements to the last of
                 # them: they are the first statements of the method, with only comments in between
@@ -209,6 +347,41 @@ def migrate_source(source: str) -> tuple[str, list[str]]:
                 if following < len(lines) and len(lines[following]) - len(lines[following].lstrip()) >= body_indent:
                     end = following
                 method_edits.append((start, end, []))
+                body_start = max(body_start, end)
+
+            if old_launch or _is_block_run(cls, method):
+                # The end of the method: copy_to_host(), remove_tmp_files(), the check of the outputs and the return
+                tail_edits, tail_manual, copied = _tail_edits(method, lines, body_start, where)
+                method_edits += tail_edits
+                manual += tail_manual
+                if tail_edits and not copied and not add_empty_stage and not any(
+                        isinstance(node, ast.FunctionDef) and node.name == "stage_files" for node in cls.body):
+                    manual.append(f"{where}: run() did not call copy_to_host() and BiobbObject.launch() calls it now: if "
+                                  "the block writes its outputs on the host, define an empty stage_files() method")
+                if not tail_manual:
+                    # Early returns of the exit code: return without a value, BiobbObject.launch() returns self.return_code
+                    restart_returns = {id(node) for statement in ast.walk(method) if isinstance(statement, ast.If)
+                                       and _self_call(statement.test, "check_restart") for node in ast.walk(statement)}
+                    returns = [node for node in _walk(method) if isinstance(node, ast.Return) and node.value is not None
+                               and id(node) not in restart_returns and not (tail_edits and node is method.body[-1])]
+                    for node in sorted(returns, key=lambda node: node.lineno):
+                        if _returns_exit_code(node, method) and node.lineno == node.end_lineno and node.lineno - 1 not in changed_lines:
+                            text = lines[node.lineno - 1]
+                            changed_lines[node.lineno - 1] = text[:node.col_offset] + "return" + text[node.end_col_offset:]
+                        else:
+                            tail_manual.append(f"line {node.lineno}: {cls.name}.{method.name}() returns {ast.unparse(node.value)}"  # type: ignore
+                                               ": set self.return_code and return without a value")
+                    manual += tail_manual
+                if not tail_manual and isinstance(method.returns, ast.Name) and method.returns.id == "int" \
+                        and method.returns.lineno == method.returns.end_lineno:
+                    # run() returns nothing
+                    index = method.returns.lineno - 1
+                    text = changed_lines.get(index, lines[index])
+                    offset = len(text) - len(lines[index]) if method.returns.lineno == method.lineno else 0
+                    changed_lines[index] = (text[:method.returns.col_offset + offset] + "None"
+                                            + text[method.returns.end_col_offset + offset:])
+
+            method_edits += [(index, index + 1, [text]) for index, text in changed_lines.items()]
             if add_empty_stage:
                 indent = lines[first_line][:len(lines[first_line]) - len(lines[first_line].lstrip())]
                 method_edits.append((first_line, first_line, [EMPTY_STAGE_FILES.format(indent=indent)]))
@@ -242,8 +415,9 @@ def python_files(path: Path) -> list[Path]:
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Migrate building blocks: @launchlogger launch() -> run(), "
-                                                 "without the restart check and the staging done by BiobbObject.launch().")
+    parser = argparse.ArgumentParser(description="Migrate building blocks: @launchlogger launch() -> run(), without the "
+                                                 "restart check, the staging, the copy of the outputs, the removal of the "
+                                                 "temporary files and the return of the exit code done by BiobbObject.launch().")
     parser.add_argument("paths", nargs="+", help="Python files or directories to migrate.")
     parser.add_argument("--dry-run", action="store_true", help="Only print the files that would change.")
     args = parser.parse_args(argv)

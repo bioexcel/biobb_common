@@ -18,9 +18,6 @@ class Block(BiobbObject):
 
     def run(self):
         self.run_biobb()
-        self.copy_to_host()
-        self.remove_tmp_files()
-        return self.return_code
 
 
 def _run(cmd, **properties):
