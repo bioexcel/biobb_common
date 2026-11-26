@@ -633,11 +633,14 @@ class BiobbObject:
         """Go from a host path inside the sandbox to the path the command uses, relative to the
         sandbox (locally and in containers). ValueError if it is not in the sandbox."""
         unique_dir = self.stage_io_dict.get("unique_dir")
-        if not unique_dir or self.disable_sandbox:
+        if not unique_dir:
             return str(host_path)
         try:
             return str(Path(host_path).resolve().relative_to(Path(unique_dir).resolve()))
         except ValueError:
+            # Without sandbox the command runs in the current directory: locally it sees the other host paths
+            if self.disable_sandbox:
+                return str(host_path)
             raise ValueError(f"{host_path} is not in the sandbox {unique_dir}: the command can not see it") from None
 
     def remove_tmp_files(self):

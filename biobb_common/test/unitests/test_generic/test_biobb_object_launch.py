@@ -326,6 +326,17 @@ class TestBiobbObjectLaunch():
         block.remove_tmp_files()
         assert not Path(tmp_dir).exists()
 
+    def test_staged_path_disable_sandbox(self, tmp_path, monkeypatch):
+        """With disable_sandbox the command runs in the current directory, mounted in a container: its files
+        by their path relative to it, the other host paths as they are."""
+        monkeypatch.chdir(tmp_path)
+        block = FolderTest(properties={**self.properties, "disable_sandbox": True, "container_path": "docker"},
+                           input_folder=self.paths["input_folder"], output_folder=str(tmp_path / "output_folder"))
+        block.stage_files()
+        tmp_file = block.create_tmp_file(".gro")
+        assert Path(tmp_file).parent == tmp_path and block.staged_path(tmp_file) == Path(tmp_file).name
+        assert block.staged_path(self.paths["input_folder"]) == self.paths["input_folder"]
+
     def test_sandbox_file_without_sandbox(self, tmp_path):
         """The paths of io_dict: sandbox disabled, block without sandbox, optional files not given and unknown files."""
         paths = {"input_folder": self.paths["input_folder"], "output_folder": str(tmp_path / "output_folder")}
