@@ -44,6 +44,16 @@ default of the docstring:
   ``properties.get("x", default)`` inside other statements becomes ``self.x``. The other uses of
   ``properties`` become ``self.properties`` (the given properties with the global ones).
 
+And the end of the modules (``migrate_launcher()``), where ``launcher(ToolName)`` makes the launcher
+function and ``ToolName.main()`` is the command line, both from the class:
+
+* ``def tool_name(...): return ToolName(**dict(locals())).launch()`` becomes
+  ``tool_name = launcher(ToolName)``, which has the signature of the constructor: the annotations of the
+  launcher that the constructor lacks move to the constructor, with the ``None`` default of ``properties``.
+* ``tool_name.__doc__ = ToolName.__doc__`` and ``main = ToolName.get_main(tool_name, "...")`` are removed
+  and ``if __name__ == "__main__": main()`` calls ``ToolName.main()``.
+* The console scripts of ``setup.py``, ``<module>:main``, become ``<module>:ToolName.main``.
+
 Hidden directories and ``build`` directories are skipped. What can not be migrated is reported
 and not changed:
 
@@ -69,6 +79,8 @@ and not changed:
   of ``("gmx")``), an ``io_dict`` that is not the documented arguments (kept: leave only the
   changes after ``super().__init__()``), statements before ``super().__init__(properties)`` and
   classes whose docstring BiobbObject can not read (an intermediate class: remove its constructor).
+* ``get_main()`` with ``custom_flags`` (add them to the class: ``custom_flags = {...}``), launchers of a
+  class without constructor, launcher arguments the constructor does not have and other uses of ``main()``.
 """
 import argparse
 import ast
@@ -736,6 +748,247 @@ def migrate_constructors(source: str) -> tuple[str, list[str]]:
     return migrated, manual
 
 
+REMOVED = "\0removed\n"
+LAUNCHER_IMPORT = "from biobb_common.generic.biobb_object import launcher\n"
+BIOBB_OBJECT_IMPORT = re.compile(r"^from biobb_common\.generic\.biobb_object import BiobbObject$", re.MULTILINE)
+ENTRY_POINT = re.compile(r"""(?P<head>["']\s*[\w.-]+\s*=\s*)(?P<module>[\w.]+):main(?P<tail>\s*["'])""")
+
+
+def _launched_class(function: ast.FunctionDef) -> Optional[str]:
+    """Go from a module function to the name of the block class it launches, if it only does
+    ``return ToolName(**dict(locals())).launch()`` or passes each of its arguments by name."""
+    body = [statement for statement in function.body
+            if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant) and isinstance(statement.value.value, str))]
+    if len(body) != 1 or not isinstance(body[0], ast.Return):
+        return None
+    call = body[0].value
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "launch"
+            and not call.args and not call.keywords and isinstance(call.func.value, ast.Call)
+            and isinstance(call.func.value.func, ast.Name)):
+        return None
+    create = call.func.value
+    if create.args:
+        return None
+    if ast.unparse(create).endswith(("(**dict(locals()))", "(**locals())")):
+        return create.func.id  # type: ignore[attr-defined]
+    arguments = {argument.arg for argument in function.args.posonlyargs + function.args.args + function.args.kwonlyargs}
+    kwarg = function.args.kwarg.arg if function.args.kwarg else None
+    by_name = {keyword.arg for keyword in create.keywords if keyword.arg and isinstance(keyword.value, ast.Name) and keyword.value.id == keyword.arg}
+    rest = [keyword for keyword in create.keywords if keyword.arg is None]
+    if by_name == arguments and len(by_name) + len(rest) == len(create.keywords) and all(
+            isinstance(keyword.value, ast.Name) and keyword.value.id == kwarg for keyword in rest):
+        return create.func.id  # type: ignore[attr-defined]
+    return None
+
+
+def _parameters(function: ast.FunctionDef) -> list[tuple[ast.arg, Optional[ast.expr]]]:
+    """Return the parameters of **function** with their defaults, without ``*args`` and ``**kwargs``."""
+    positional = function.args.posonlyargs + function.args.args
+    defaults: list[Optional[ast.expr]] = [None] * (len(positional) - len(function.args.defaults)) + list(function.args.defaults)
+    return list(zip(positional, defaults)) + list(zip(function.args.kwonlyargs, function.args.kw_defaults))
+
+
+def _accepts_none(annotation: str) -> bool:
+    return "Optional[" in annotation or "None" in annotation or annotation == "Any"
+
+
+def _signature_replacements(source: str, init: ast.FunctionDef, function: ast.FunctionDef,
+                            optional_imported: bool) -> tuple[list[tuple[object, str]], list[str]]:
+    """Go from the constructor of a block and its launcher to the replacements of the constructor parameters that
+    keep what the launcher had: the annotations the constructor lacks and the ``None`` default of ``properties``."""
+    launcher_parameters = {argument.arg: (argument, default) for argument, default in _parameters(function)}
+    init_parameters = _parameters(init)[1:]  # self
+    replacements: list[tuple[object, str]] = []
+    manual = [f"{function.name}(): argument {name} is not an argument of the constructor, the launcher gets the ones of the class"
+              for name in launcher_parameters if name not in {argument.arg for argument, _ in init_parameters}]
+    for index, (argument, default) in enumerate(init_parameters):
+        if argument.arg not in launcher_parameters:
+            continue
+        launcher_argument, launcher_default = launcher_parameters[argument.arg]
+        new_annotation = ast.get_source_segment(source, launcher_argument.annotation) if (
+            argument.annotation is None and launcher_argument.annotation is not None) else None
+        new_default = ast.get_source_segment(source, launcher_default) if (
+            argument.arg == "properties" and default is None and launcher_default is not None) else None
+        if new_annotation is None and new_default is None:
+            continue
+        if new_default is not None and any(later_default is None for _, later_default in init_parameters[index + 1:]):
+            manual.append(f"{function.name}(): properties has no default in the constructor and the arguments after it are required")
+            new_default = None
+            if new_annotation is None:
+                continue
+        annotation = new_annotation or (ast.get_source_segment(source, argument.annotation) if argument.annotation else None)
+        default_text = new_default or (ast.get_source_segment(source, default) if default is not None else None)
+        if new_annotation and default_text == "None" and not _accepts_none(new_annotation):
+            annotation = f"Optional[{new_annotation}]" if optional_imported else f"{new_annotation} | None"
+        text = argument.arg + (f": {annotation}" if annotation else "")
+        if default_text is not None:
+            text += f" = {default_text}" if annotation else f"={default_text}"
+        end = default if default is not None else argument
+        span = type("Span", (), {"lineno": argument.lineno, "col_offset": argument.col_offset,
+                                 "end_lineno": end.end_lineno, "end_col_offset": end.end_col_offset})
+        if span.lineno != span.end_lineno:
+            manual.append(f"{function.name}(): parameter {argument.arg} of the constructor spans several lines, give it the annotation of the launcher by hand")
+            continue
+        replacements.append((span, text))
+    return replacements, manual
+
+
+def _is_main_block(node: ast.stmt) -> bool:
+    """``if __name__ == "__main__":``"""
+    return (isinstance(node, ast.If) and isinstance(node.test, ast.Compare) and isinstance(node.test.left, ast.Name)
+            and node.test.left.id == "__name__" and len(node.test.comparators) == 1
+            and isinstance(node.test.comparators[0], ast.Constant) and node.test.comparators[0].value == "__main__")
+
+
+def _unused_typing_names(original: str, migrated: str) -> set[str]:
+    """Names imported from typing that the migrated code no longer uses."""
+    tree = ast.parse(migrated)
+    imported = {alias.asname or alias.name for node in tree.body if isinstance(node, ast.ImportFrom) and node.module == "typing"
+                for alias in node.names}
+
+    def used(text: str, name: str) -> bool:
+        code = [line for line in text.splitlines() if not line.startswith("from typing import")]
+        return any(re.search(rf"\b{name}\b", line) for line in code)
+    return {name for name in imported if used(original, name) and not used(migrated, name)}
+
+
+def _tidy_removed(lines: list[str]) -> list[str]:
+    """Remove the REMOVED lines with the blank lines above them, or the ones below them if there are none above."""
+    result: list[str] = []
+    index = 0
+    while index < len(lines):
+        if lines[index] != REMOVED and lines[index].strip():
+            result.append(lines[index])
+            index += 1
+            continue
+        run = []
+        while index < len(lines) and (lines[index] == REMOVED or not lines[index].strip()):
+            run.append(lines[index])
+            index += 1
+        if REMOVED in run:
+            last = len(run) - run[::-1].index(REMOVED)
+            run = run[last:] or run[:run.index(REMOVED)][:2]
+        result += run
+    return result
+
+
+def migrate_launcher(source: str) -> tuple[str, list[str]]:
+    """Return **source** with the end of the module of the blocks migrated, and the list of what has to be migrated
+    by hand: the launcher function becomes ``tool_name = launcher(ToolName)`` (its annotations, and the ``None``
+    default of ``properties``, move to the constructor), ``tool_name.__doc__ = ToolName.__doc__`` and
+    ``main = ToolName.get_main(...)`` are removed and ``if __name__ == "__main__":`` calls ``ToolName.main()``."""
+    if ".get_main(" not in source and "(**dict(locals())).launch()" not in source:
+        return source, []
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source)
+    except SyntaxError as error:
+        return source, [f"line {error.lineno}: can not be parsed: {error.msg}"]
+    lines = source.splitlines(keepends=True)
+    classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
+    optional_imported = any(isinstance(node, ast.ImportFrom) and node.module == "typing" and "Optional" in {alias.name for alias in node.names}
+                            for node in tree.body)
+    edits: list[tuple[int, int, list[str]]] = []
+    manual: list[str] = []
+    launched: dict[str, str] = {}
+    for function in (node for node in tree.body if isinstance(node, ast.FunctionDef)):
+        class_name = _launched_class(function)
+        if class_name is None:
+            continue
+        cls = classes.get(class_name)
+        init = next((node for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == "__init__"), None) if cls else None
+        if init is None:
+            manual.append(f"{function.name}(): {class_name} is not a class of the module with a constructor, the launcher would not get its arguments")
+            continue
+        replacements, messages = _signature_replacements(source, init, function, optional_imported)
+        manual += messages
+        if replacements:
+            header = type("Header", (), {"lineno": init.lineno, "end_lineno": max(span.end_lineno for span, _ in replacements)})  # type: ignore[attr-defined]
+            edits.append((init.lineno - 1, header.end_lineno, _replace(header, lines, replacements)))  # type: ignore[arg-type]
+        start = (function.decorator_list[0].lineno if function.decorator_list else function.lineno) - 1
+        edits.append((start, function.end_lineno, [f"{function.name} = launcher({class_name})\n"]))  # type: ignore[arg-type]
+        launched[function.name] = class_name
+
+    main_class: Optional[str] = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+            if (isinstance(target, ast.Attribute) and target.attr == "__doc__" and isinstance(target.value, ast.Name)
+                    and target.value.id in launched and ast.unparse(value) == f"{launched[target.value.id]}.__doc__"):
+                edits.append((node.lineno - 1, node.end_lineno, [REMOVED]))  # type: ignore[arg-type]
+            elif (isinstance(target, ast.Name) and target.id == "main" and isinstance(value, ast.Call)
+                    and isinstance(value.func, ast.Attribute) and value.func.attr == "get_main" and isinstance(value.func.value, ast.Name)):
+                if not value.args or ast.unparse(value.args[0]) not in launched:
+                    manual.append(f"line {node.lineno}: main = get_main() of a function that is not a launcher")
+                    continue
+                main_class = value.func.value.id
+                flags = [keyword for keyword in value.keywords if keyword.arg == "custom_flags"] + value.args[2:3]
+                if flags:
+                    manual.append(f"line {node.lineno}: add custom_flags = {ast.get_source_segment(source, flags[0].value if isinstance(flags[0], ast.keyword) else flags[0])} "
+                                  f"to the {main_class} class")
+                edits.append((node.lineno - 1, node.end_lineno, [REMOVED]))  # type: ignore[arg-type]
+    if not launched:
+        return source, manual + (["get_main() without a launcher function: migrate by hand"] if ".get_main(" in source else [])
+    main_class = main_class or next(iter(launched.values()))
+    for node in (node for node in tree.body if _is_main_block(node)):
+        statement = node.body[0]  # type: ignore[attr-defined]
+        if len(node.body) == 1 and ast.unparse(statement) == "main()":  # type: ignore[attr-defined]
+            indent = lines[statement.lineno - 1][:len(lines[statement.lineno - 1]) - len(lines[statement.lineno - 1].lstrip())]
+            edits.append((statement.lineno - 1, statement.end_lineno, [f"{indent}{main_class}.main()\n"]))
+        elif any(isinstance(call, ast.Name) and call.id == "main" for call in ast.walk(node)):
+            manual.append(f"line {node.lineno}: call {main_class}.main() instead of main() in if __name__ == \"__main__\"")
+
+    for start, end, new_lines in sorted(edits, reverse=True):
+        lines[start:end] = new_lines
+    migrated = "".join(_tidy_removed(lines))
+    # Imports: launcher, and the typing names only the launcher used
+    if BIOBB_OBJECT_IMPORT.search(migrated):
+        migrated = BIOBB_OBJECT_IMPORT.sub("from biobb_common.generic.biobb_object import BiobbObject, launcher", migrated, count=1)
+    else:
+        last_import = max(node.end_lineno for node in ast.parse(migrated).body if isinstance(node, (ast.Import, ast.ImportFrom)))  # type: ignore[type-var]
+        migrated_lines = migrated.splitlines(keepends=True)
+        migrated_lines.insert(last_import, LAUNCHER_IMPORT)  # type: ignore[arg-type]
+        migrated = "".join(migrated_lines)
+    for name in _unused_typing_names(source, migrated):
+        import_line = re.search(r"^from typing import (.+)\n", migrated, re.MULTILINE)
+        if not import_line or "(" in import_line.group(1):
+            manual.append(f"remove the unused {name} import")
+            continue
+        names = [imported.strip() for imported in import_line.group(1).split(",") if imported.strip() != name]
+        migrated = migrated.replace(import_line.group(0), f"from typing import {', '.join(names)}\n" if names else "", 1)
+    try:
+        ast.parse(migrated)
+    except SyntaxError:
+        return source, manual + ["the migrated module can not be parsed: migrate it by hand"]
+    return migrated, manual
+
+
+def migrate_entry_points(source: str, root: Path) -> tuple[str, list[str]]:
+    """Return the **source** of a setup.py with the console scripts of the blocks migrated, ``<module>:main`` ->
+    ``<module>:ToolName.main``, and the list of the entry points that could not be migrated. The modules are
+    looked up in **root**, the folder of the setup.py."""
+    manual: list[str] = []
+
+    def migrate(match: re.Match) -> str:
+        module = root.joinpath(*match.group("module").split(".")).with_suffix(".py")
+        class_name = None
+        if module.exists():
+            # The class of ToolName.main() in a migrated module, or of main = ToolName.get_main(...)
+            for node in ast.parse(module.read_text()).body:
+                text = ast.unparse(node.body[0]) if _is_main_block(node) and len(node.body) == 1 else ast.unparse(node)  # type: ignore[attr-defined]
+                found = re.fullmatch(r"(\w+)\.main\(\)", text) or re.match(r"main = (\w+)\.get_main\(", text)
+                if found:
+                    class_name = found.group(1)
+        if class_name is None:
+            # Not a block, ie: the command line of the provenance
+            if not module.exists():
+                manual.append(f"{match.group('module')}:main: module not found in {root}")
+            return match.group(0)
+        return f"{match.group('head')}{match.group('module')}:{class_name}.main{match.group('tail')}"
+    return ENTRY_POINT.sub(migrate, source), manual
+
+
 def python_files(path: Path) -> list[Path]:
     """Return **path** if it is a file, or the Python files inside it, skipping hidden and build directories."""
     if not path.is_dir():
@@ -748,7 +1001,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Migrate building blocks: @launchlogger launch() -> run(), without the "
                                                  "restart check, the staging, the copy of the outputs, the removal of the "
                                                  "temporary files and the return of the exit code done by BiobbObject.launch(); "
-                                                 "constructors without the io_dict and the properties built by BiobbObject.__init__.")
+                                                 "constructors without the io_dict and the properties built by BiobbObject.__init__; "
+                                                 "launcher functions made by launcher(ToolName) and console scripts ToolName.main.")
     parser.add_argument("paths", nargs="+", help="Python files or directories to migrate.")
     parser.add_argument("--dry-run", action="store_true", help="Only print the files that would change.")
     args = parser.parse_args(argv)
@@ -760,6 +1014,11 @@ def main(argv=None) -> int:
         migrated, manual = migrate_source(source)
         migrated, constructor_manual = migrate_constructors(migrated)
         manual += constructor_manual
+        migrated, launcher_manual = migrate_launcher(migrated)
+        manual += launcher_manual
+        if file.name == "setup.py":
+            migrated, entry_point_manual = migrate_entry_points(migrated, file.parent)
+            manual += entry_point_manual
         for message in manual:
             print(f"MANUAL {file}: {message}", file=sys.stderr)
         if migrated != source:

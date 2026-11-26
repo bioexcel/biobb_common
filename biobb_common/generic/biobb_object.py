@@ -2,10 +2,13 @@
 import ast
 import difflib
 import importlib
+import inspect
 import logging
 import os
+import re
 import shutil
 import subprocess
+import sys
 import warnings
 import argparse
 from logging import Logger
@@ -13,7 +16,7 @@ from pathlib import Path, PurePath
 from pydoc import locate
 from sys import platform
 from contextlib import contextmanager
-from typing import Any, Iterator, Optional, Union, final
+from typing import Any, Callable, ClassVar, Iterator, Optional, ParamSpec, Union, final
 from biobb_common.configuration import settings
 from biobb_common.command_wrapper import cmd_wrapper
 from biobb_common.tools import file_utils as fu
@@ -79,6 +82,10 @@ class BiobbObject:
 
 
     """
+
+    # Short command line flags of the arguments, ie: {"output_trj_path": "-t"}. By default -i and -o for a block with
+    # one input or one output argument
+    custom_flags: ClassVar[dict[str, str]] = {}
 
     def __init__(self, /, properties: Optional[dict] = None, **kwargs) -> None:
         """Go from the arguments and the properties of a block to its attributes: ``io_dict`` with the
@@ -669,50 +676,74 @@ class BiobbObject:
         return []
 
     @classmethod
-    def get_main(cls, launcher, description, custom_flags=None):
-        """Get command line execution of this building block. Please check the command line documentation."""
-        def main():
-            # Get the arguments and properties from the class docstring
-            doc_arguments_dict, _ = fu.get_doc_dicts(cls.__doc__)
-            # Create the argument parser
-            parser = argparse.ArgumentParser(description=description,
-                                             formatter_class=lambda prog: argparse.RawTextHelpFormatter(prog, width=99999))
-            parser.add_argument(
-                "-c", "--config", required=False,
-                help="This file can be a YAML file, JSON file or JSON string",
-            )
-            required_args = parser.add_argument_group("required arguments")
-            optional_args = parser.add_argument_group("optional arguments")
-            # Use the doc_arguments_dict to add arguments to the parser
-            # If we have only one input or output argument, we can use shorthand flags -i/-o
-            input_args = [arg for arg, arg_dict in doc_arguments_dict.items() if arg_dict.get("input_output", "").lower().startswith("input")]
-            output_args = [arg for arg, arg_dict in doc_arguments_dict.items() if arg_dict.get("input_output", "").lower().startswith("output")]
+    def main(cls) -> None:
+        """Go from the command line (one flag per documented argument and ``-c/--config`` with the
+        properties) to an execution of the block, and exit with its exit code."""
+        # Get the arguments and properties from the class docstring
+        doc_arguments_dict, _ = fu.get_doc_dicts(cls.__doc__)
+        # Title and description lines of the docstring, with the RST links reduced to their text
+        header = [line.strip().lstrip("|").strip() for line in (cls.__doc__ or "").strip().splitlines()[1:3]]
+        description = "\n".join(re.sub(r"`([^`<]+?)\s*<[^>]+>`_", r"\1", line) for line in header)
+        # Create the argument parser
+        parser = argparse.ArgumentParser(description=description,
+                                         formatter_class=lambda prog: argparse.RawTextHelpFormatter(prog, width=99999))
+        parser.add_argument(
+            "-c", "--config", required=False,
+            help="This file can be a YAML file, JSON file or JSON string",
+        )
+        required_args = parser.add_argument_group("required arguments")
+        optional_args = parser.add_argument_group("optional arguments")
+        # Use the doc_arguments_dict to add arguments to the parser
+        # If we have only one input or output argument, we can use shorthand flags -i/-o
+        input_args = [arg for arg, arg_dict in doc_arguments_dict.items() if arg_dict.get("input_output", "").lower().startswith("input")]
+        output_args = [arg for arg, arg_dict in doc_arguments_dict.items() if arg_dict.get("input_output", "").lower().startswith("output")]
 
-            for argument, argument_dict in doc_arguments_dict.items():
-                # Determine if we should add shorthand flags
-                shorthand_flags = [f'--{argument}']
+        for argument, argument_dict in doc_arguments_dict.items():
+            # Determine if we should add shorthand flags
+            shorthand_flags = [f'--{argument}']
 
-                # Check if custom flags are provided for this argument
-                if custom_flags and argument in custom_flags:
-                    shorthand_flags.insert(0, custom_flags[argument])
-                elif len(input_args) == 1 and argument in input_args:
-                    shorthand_flags.insert(0, '-i')
-                elif len(output_args) == 1 and argument in output_args:
-                    shorthand_flags.insert(0, '-o')
-                help_str = argument_dict.get("description", "") + f". Accepted formats: {', '.join(argument_dict.get('formats', {}).keys())}."
-                if argument_dict["optional"]:
-                    optional_args.add_argument(*shorthand_flags, required=False, help=help_str)
-                else:
-                    required_args.add_argument(*shorthand_flags, required=True, help=help_str)
-            # Parse the arguments from the command line
-            args = parser.parse_args()
-            args.config = args.config or "{}"
-            # Get the properties from the configuration yaml
-            properties = settings.ConfReader(config=args.config).get_prop_dic()
-            args_dict = vars(args)
-            args_dict.pop('config', None)
-            # Remove keys with None values from args_dict
-            args_dict = {k: v for k, v in args_dict.items() if v is not None}
-            # Return the function without executing it
-            launcher(**args_dict, properties=properties)
-        return main
+            # Check if custom flags are provided for this argument
+            if argument in cls.custom_flags:
+                shorthand_flags.insert(0, cls.custom_flags[argument])
+            elif len(input_args) == 1 and argument in input_args:
+                shorthand_flags.insert(0, '-i')
+            elif len(output_args) == 1 and argument in output_args:
+                shorthand_flags.insert(0, '-o')
+            help_str = argument_dict.get("description", "") + f". Accepted formats: {', '.join(argument_dict.get('formats', {}).keys())}."
+            if argument_dict["optional"]:
+                optional_args.add_argument(*shorthand_flags, required=False, help=help_str)
+            else:
+                required_args.add_argument(*shorthand_flags, required=True, help=help_str)
+        # Parse the arguments from the command line
+        args = parser.parse_args()
+        args.config = args.config or "{}"
+        # Get the properties from the configuration yaml
+        properties = settings.ConfReader(config=args.config).get_prop_dic()
+        args_dict = vars(args)
+        args_dict.pop('config', None)
+        # Remove keys with None values from args_dict
+        args_dict = {k: v for k, v in args_dict.items() if v is not None}
+        sys.exit(cls(**args_dict, properties=properties).launch())
+
+
+P = ParamSpec("P")
+
+
+def launcher(block_class: Callable[P, BiobbObject]) -> Callable[P, int]:
+    """Go from a block class to its launcher function: same arguments as the class, it creates the
+    block and returns the exit code of its ``launch()``. Usage, at the end of the module of the block:
+    ``tool_name = launcher(ToolName)``."""
+    def launch_block(*args: P.args, **kwargs: P.kwargs) -> int:
+        return block_class(*args, **kwargs).launch()
+
+    # Named after the module of the block (ie: biobb_pdb_tools.pdb_tools.biobb_pdb_selchain), where it is defined
+    module = block_class.__module__
+    launch_block.__name__ = launch_block.__qualname__ = module.rsplit(".", 1)[-1]
+    launch_block.__module__ = module
+    launch_block.__doc__ = block_class.__doc__
+    # The signature and annotations of the class for help(), Jupyter and Sphinx
+    signature = inspect.signature(block_class).replace(return_annotation=int)
+    launch_block.__signature__ = signature  # type: ignore[attr-defined]
+    launch_block.__annotations__ = {name: parameter.annotation for name, parameter in signature.parameters.items()
+                                    if parameter.annotation is not parameter.empty} | {"return": int}
+    return launch_block

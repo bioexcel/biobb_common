@@ -6,7 +6,7 @@ import os
 import shutil
 from typing import Optional
 
-from biobb_common.generic.biobb_object import BiobbObject
+from biobb_common.generic.biobb_object import BiobbObject, launcher
 from biobb_common.tools import file_utils as fu
 
 
@@ -69,14 +69,7 @@ class FolderTest(BiobbObject):
         fu.log('Directory contents: ' + str(os.listdir(sandbox_output_folder)), self.out_log, self.global_log)
 
 
-def folder_test(output_folder: str, input_folder: Optional[str] = None, properties: Optional[dict] = None, **kwargs) -> int:
-    """Create :class:`FolderTest <biobb_haddock.haddock.folder_test>` class and
-    execute the :meth:`launch() <biobb_haddock.haddock.folder_test.launch>` method."""
-    return FolderTest(**dict(locals())).launch()
-
-
-folder_test.__doc__ = FolderTest.__doc__
-main = FolderTest.get_main(folder_test, "Wrapper of the HADDOCK3 FolderTest module.")
+folder_test = launcher(FolderTest)
 
 if __name__ == "__main__":
-    main()
+    FolderTest.main()

@@ -24,7 +24,7 @@ setuptools.setup(
     python_requires='>=3.10',
     entry_points={
         "console_scripts": [
-            "folder_test = biobb_common.generic.folder_test:main",
+            "folder_test = biobb_common.generic.folder_test:FolderTest.main",
             "biobb_provenance = biobb_common.provenance.cli:main",
         ]
     },

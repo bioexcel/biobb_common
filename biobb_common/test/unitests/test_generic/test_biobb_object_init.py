@@ -7,7 +7,7 @@ from typing import Optional
 import pytest
 
 from biobb_common import biobb_global_properties
-from biobb_common.generic.biobb_object import BiobbObject
+from biobb_common.generic.biobb_object import BiobbObject, launcher
 from biobb_common.tools.migrate_launch import main, migrate_constructors
 
 DOCSTRING = '''
@@ -56,8 +56,7 @@ class NoConstructorBlock(BiobbObject):
         pass
 
 
-def block(input_path: str, output_path: str, input_zip_path: Optional[str] = None, properties: Optional[dict] = None, **kwargs) -> int:
-    return Block(**dict(locals())).launch()
+block = launcher(Block)
 
 
 @pytest.fixture
