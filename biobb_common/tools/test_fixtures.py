@@ -45,6 +45,11 @@ def test_setup(test_object, dict_key: Optional[str] = None, config: Optional[str
         test_object.properties = conf.get_prop_dic()
         test_object.paths = {k: v.replace('test_data_dir', test_object.data_dir, 1).replace('test_reference_dir', test_object.reference_dir, 1) for k, v in conf.get_paths_dic().items()}
 
+    # The test configs set container_user_id to the uid of the CI runner (1001): run the
+    # containers as the user running the tests, so that the host can read their outputs
+    if test_object.properties.get('container_user_id') and hasattr(os, 'getuid'):
+        test_object.properties['container_user_id'] = str(os.getuid())
+
     fu.create_dir(test_object.properties['path'])
     os.chdir(test_object.properties['path'])
 
