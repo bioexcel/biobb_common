@@ -15,6 +15,7 @@ This release moves the work that every building block used to repeat into `Biobb
 * [FEATURE] For the Python code of a block, `sandbox_file()` gives the host path of a staged file and `staged_path()` the path the command uses for a file created in the sandbox, locally and in containers.
 * [FEATURE] `run_biobb(cwd=...)` runs the command in a folder inside the sandbox, for tools that resolve their paths from the folder they run in (ie: the configuration of HADDOCK3). `CmdWrapper` takes the directory where the command runs (`cwd`), written in the log.
 * [FIX] `create_tmp_dir()` failed on every call.
+* [FIX] With `disable_sandbox`, the outputs stay where the command writes them: a file of the current folder with the name of an output was copied over it, and the outputs outside the current folder were logged as missing.
 * [UPDATE] Blocks with a list property that can also be given as a string (`"A, B"` or `"A B"`) read it with one shared function, `file_utils.str_to_list()`, instead of a copy in each package, so all of them read these strings the same way.
 * [FEATURE] Provenance crates record a quick hash of each file next to its sha256, so `biobb_provenance verify` can check large trajectories without reading them whole (`--strict` compares the sha256 too). New dependency: `xxhash`.
 * [FEATURE] Workflow provenance connects steps that are linked through the workflow script itself, such as a zip file built from the outputs of a step or a file edited between two steps. These links are inferred and marked as such.

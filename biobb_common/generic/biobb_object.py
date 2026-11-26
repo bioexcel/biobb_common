@@ -360,7 +360,8 @@ class BiobbObject:
            block stages with its inputs.
         5. :meth:`stage_files` copies the input files to the sandbox.
         6. :meth:`run` executes the tool wrapped by the block.
-        7. :meth:`copy_to_host` copies the output files from the sandbox to the host.
+        7. :meth:`copy_to_host` copies the output files from the sandbox to the host (nothing to
+           copy with disable_sandbox).
         8. :meth:`remove_tmp_files` removes the sandbox and the temporary files.
         9. :meth:`check_arguments` warns about the output files that do not exist.
 
@@ -569,8 +570,11 @@ class BiobbObject:
 
     def copy_to_host(self):
         """Copy output files from the sandbox to the host system (from stage to out). A dir output
-        named .zip is a file, as for the inputs in :meth:`stage_files`. Called by :meth:`launch`
-        after :meth:`run`: blocks do not call it."""
+        named .zip is a file, as for the inputs in :meth:`stage_files`. Without sandbox
+        (disable_sandbox) the command writes the outputs at their paths: there is nothing to copy.
+        Called by :meth:`launch` after :meth:`run`: blocks do not call it."""
+        if self.disable_sandbox:
+            return
         for file_ref, file_path in self.stage_io_dict["out"].items():
             dest_path = Path(self.io_dict["out"][file_ref])
 

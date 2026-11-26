@@ -371,6 +371,19 @@ class TestBiobbObjectLaunch():
         assert block.launch() == 0
         assert zipfile.ZipFile(tmp_path / "output_folder.zip").namelist() == ["file_1.txt"]
 
+    def test_copy_to_host_without_sandbox(self, tmp_path, monkeypatch):
+        """With disable_sandbox the command writes the outputs at their paths: copy_to_host() neither logs them
+        as missing nor copies over them a file of the current directory with their name."""
+        monkeypatch.chdir(tmp_path)
+        output = tmp_path / "outputs" / "output_folder.zip"
+        output.parent.mkdir()
+        properties = {**self.properties, "disable_sandbox": True, "path": str(tmp_path / "step")}
+        assert ZipFolderTest(properties=properties, output_folder=str(output)).launch() == 0
+        assert "missing in the sandbox" not in "".join(p.read_text() for p in (tmp_path / "step").glob("*log*.out"))
+        Path("output_folder.zip").write_text("stale")
+        assert ZipFolderTest(properties=properties, output_folder=str(output)).launch() == 0
+        assert zipfile.ZipFile(output).namelist() == ["file_1.txt"] and Path("output_folder.zip").read_text() == "stale"
+
     def test_missing_outputs_warn(self, tmp_path):
         properties = {**self.properties, "sandbox_path": str(tmp_path / "sandboxes")}
         block = type("NoOutput", (NoSandboxFolderTest,), {"__doc__": FolderTest.__doc__, "run": lambda self: None})(
