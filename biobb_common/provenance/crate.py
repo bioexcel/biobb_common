@@ -189,11 +189,13 @@ def _add_environment(crate: ROCrate, environment: dict[str, Any]):
 
 
 def environment_label(environment: dict[str, Any]) -> str:
-    """Return a short description of an execution environment, ie: "user@node1 (SLURM cluster mn5, job 123): Linux 6.8, x86_64, 112 CPUs"."""
+    """Return a short description of an execution environment, ie: "user@node1 (SLURM cluster mn5, job 123): Linux 6.8, x86_64, 4 of 112 CPUs"."""
     host = "@".join(str(environment[k]) for k in ("username", "hostname") if environment.get(k))
     slurm = ", ".join(f"{label} {environment[k]}" for k, label in (("slurm_cluster_name", "SLURM cluster"), ("slurm_job_id", "job")) if environment.get(k))
     machine = ", ".join(str(environment[k]) for k in ("operating_system", "architecture") if environment.get(k))
-    if environment.get("cpu_count"):
+    if environment.get("allocated_cpu_count") and environment.get("cpu_count"):
+        machine += f", {environment['allocated_cpu_count']} of {environment['cpu_count']} CPUs"
+    elif environment.get("cpu_count"):
         machine += f", {environment['cpu_count']} CPUs"
     if environment.get("gpu_model"):
         machine += f", {environment.get('gpu_count', 1)} x {environment['gpu_model']}"

@@ -5,7 +5,7 @@ import subprocess
 from importlib import metadata
 
 from biobb_common.provenance import environment
-from biobb_common.provenance.crate import _image_reference
+from biobb_common.provenance.crate import _image_reference, environment_label
 from biobb_common.provenance.environment import execution_environment
 from biobb_common.provenance.record import image_digest
 from biobb_common.provenance.software import conda_package_of_file, documented_software, image_tag, is_version, package_candidates, wrapped_software
@@ -148,6 +148,45 @@ def test_execution_environment():
     for key in ("operating_system", "architecture", "cpu_count", "python_version"):
         assert key in values
     assert not {"hostname", "user", "username"} & set(values)
+
+
+def test_allocated_resources(monkeypatch, tmp_path):
+    # cgroup v2: the job limit is on a parent cgroup (SLURM job), the step has none
+    job = tmp_path / "system.slice" / "job_123"
+    step = job / "step_0"
+    step.mkdir(parents=True)
+    (tmp_path / "memory.max").write_text("max\n")
+    (job / "memory.max").write_text(f"{4 * 1024 ** 3}\n")
+    (job / "cpu.max").write_text("300000 100000\n")
+    (step / "memory.max").write_text("max\n")
+    proc_cgroup = tmp_path / "proc_cgroup"
+    proc_cgroup.write_text("0::/system.slice/job_123/step_0\n")
+    cgroup_directories = environment._cgroup_directories
+    monkeypatch.setattr(environment, "_cgroup_directories", lambda controller: cgroup_directories(controller, tmp_path, proc_cgroup))
+    monkeypatch.setattr(environment.os, "sched_getaffinity", lambda _: set(range(8)), raising=False)
+    assert environment._allocated_memory_bytes() == 4 * 1024 ** 3
+    assert environment._allocated_cpu_count() == 3
+    # No cgroup limit: memory allocated by SLURM
+    (job / "memory.max").write_text("max\n")
+    monkeypatch.delenv("SLURM_MEM_PER_NODE", raising=False)
+    monkeypatch.setenv("SLURM_MEM_PER_CPU", "1000")
+    monkeypatch.setenv("SLURM_CPUS_ON_NODE", "4")
+    assert environment._allocated_memory_bytes() == 4000 * 1024 * 1024
+    monkeypatch.setenv("SLURM_MEM_PER_NODE", "2000")
+    assert environment._allocated_memory_bytes() == 2000 * 1024 * 1024
+    # Recorded only when less than the node resources
+    monkeypatch.setattr(environment, "_allocated_cpu_count", lambda: 4)
+    monkeypatch.setattr(environment, "_allocated_memory_bytes", lambda: 1024)
+    environment.execution_environment.cache_clear()
+    try:
+        values = environment.execution_environment()
+        assert values["allocated_cpu_count"] == 4 and values["allocated_memory_bytes"] == 1024
+        monkeypatch.setattr(environment.os, "cpu_count", lambda: 4)
+        environment.execution_environment.cache_clear()
+        assert "allocated_cpu_count" not in environment.execution_environment()
+    finally:
+        environment.execution_environment.cache_clear()
+    assert environment_label({"operating_system": "Linux 6.8", "cpu_count": 112, "allocated_cpu_count": 4}) == "Linux 6.8, 4 of 112 CPUs"
 
 
 def test_nvidia_gpus(monkeypatch):

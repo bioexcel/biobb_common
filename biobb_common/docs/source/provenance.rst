@@ -455,6 +455,13 @@ version, conda environment name, the SLURM job id, cluster name and node list, t
 count, memory and driver version (from ``nvidia-smi``), ``CUDA_VISIBLE_DEVICES`` when available and,
 unless ``provenance_user_host`` is ``False``, the hostname and the username.
 
+The core count and the memory are the ones of the whole machine (node). When the job can only use part
+of them, the CPUs and the memory it was given are also recorded (``allocated_cpu_count`` and
+``allocated_memory_bytes``): the CPUs the process is bound to (SLURM and cgroup CPU sets) limited by the
+cgroup CPU quota, and the lowest cgroup memory limit of the process and its parent cgroups (ie: the SLURM
+job), or the memory SLURM allocated (``SLURM_MEM_PER_NODE``, or ``SLURM_MEM_PER_CPU`` times
+``SLURM_CPUS_ON_NODE``) if there is no cgroup limit.
+
 The values are grouped in one entity per machine. Its id is a hash of all the values, so the steps run on
 the same machine (and SLURM job) share it in the workflow crate, and the preview shows one column per
 machine with its steps.
