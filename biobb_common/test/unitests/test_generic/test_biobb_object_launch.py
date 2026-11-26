@@ -3,8 +3,10 @@
 check_properties() -> check_arguments() -> check_restart() -> prepare() -> stage_files() -> run() ->
 copy_to_host() -> remove_tmp_files() -> check_arguments(output_files_created=True)."""
 import os
+import shutil
 import subprocess
 import sys
+import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -134,6 +136,16 @@ class CommandFolderTest(FolderTest):
         output_folder, input_folder = self.stage_io_dict["out"]["output_folder"], self.stage_io_dict["in"]["input_folder"]
         self.cmd = ["mkdir", output_folder, "&&", "ls", input_folder, ">", f"{output_folder}/listing.txt"]
         self.run_biobb()
+
+
+class ZipFolderTest(FolderTest):
+    """FolderTest whose output folder is a zip file, like the workflow data of biobb_haddock."""
+    __doc__ = FolderTest.__doc__
+
+    def run(self) -> None:
+        folder = self.create_tmp_dir()
+        Path(folder, "file_1.txt").write_text("1")
+        shutil.make_archive(self.sandbox_file("output_folder")[:-4], "zip", folder)
 
 
 class FailingCopyFolderTest(FolderTest):
@@ -351,6 +363,13 @@ class TestBiobbObjectLaunch():
         assert block.sandbox_file("input_folder") is None
         with pytest.raises(KeyError, match="output_file is not an input or output file of FolderTest"):
             block.sandbox_file("output_file")
+
+    def test_copy_zip_output_folder(self, tmp_path):
+        """A dir output named .zip is copied to the host as a file."""
+        block = ZipFolderTest(properties={**self.properties, "path": str(tmp_path / "step"), "sandbox_path": str(tmp_path)},
+                              output_folder=str(tmp_path / "output_folder.zip"))
+        assert block.launch() == 0
+        assert zipfile.ZipFile(tmp_path / "output_folder.zip").namelist() == ["file_1.txt"]
 
     def test_missing_outputs_warn(self, tmp_path):
         properties = {**self.properties, "sandbox_path": str(tmp_path / "sandboxes")}

@@ -568,13 +568,14 @@ class BiobbObject:
         self.execute_command(cwd)
 
     def copy_to_host(self):
-        """Copy output files from the sandbox to the host system (from stage to out). Called by
-        :meth:`launch` after :meth:`run`: blocks do not call it."""
+        """Copy output files from the sandbox to the host system (from stage to out). A dir output
+        named .zip is a file, as for the inputs in :meth:`stage_files`. Called by :meth:`launch`
+        after :meth:`run`: blocks do not call it."""
         for file_ref, file_path in self.stage_io_dict["out"].items():
             dest_path = Path(self.io_dict["out"][file_ref])
 
             # For directories, we need to ensure the directory exists in the sandbox
-            if self.doc_arguments_dict.get(file_ref, {}).get('type') == 'dir':
+            if self.doc_arguments_dict.get(file_ref, {}).get('type') == 'dir' and Path(file_path).suffix != '.zip':
                 # If the output is a directory, ensure it exists in the sandbox
                 sandbox_dir_path = Path(self.stage_io_dict["unique_dir"]).joinpath(file_path)
                 fu.log(f"Copying directory to host: {sandbox_dir_path} --> {dest_path}", self.out_log, self.global_log)
