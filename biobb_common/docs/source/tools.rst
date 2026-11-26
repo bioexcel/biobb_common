@@ -15,15 +15,6 @@ tools.file_utils module
     :show-inheritance:
 
 
-tools.migrate_launch module
----------------------------
-
-.. automodule:: tools.migrate_launch
-    :members:
-    :undoc-members:
-    :show-inheritance:
-
-
 tools.test_fixtures module
 --------------------------
 

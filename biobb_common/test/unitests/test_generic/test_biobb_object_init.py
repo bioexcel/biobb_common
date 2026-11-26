@@ -1,6 +1,6 @@
 # type: ignore
 """Tests of BiobbObject.__init__: io_dict from the documented arguments and one attribute per documented
-property with the default of the docstring; and of migrate_constructors(), which migrates the constructors."""
+property with the default of the docstring."""
 from pathlib import Path
 from typing import Optional
 
@@ -8,7 +8,6 @@ import pytest
 
 from biobb_common import biobb_global_properties
 from biobb_common.generic.biobb_object import BiobbObject, launcher
-from biobb_common.tools.migrate_launch import main, migrate_constructors
 
 DOCSTRING = '''
     | biobb_common Block
@@ -132,149 +131,3 @@ class TestBiobbObjectInit:
         assert output.read_text() == "content"
         with pytest.raises(FileNotFoundError, match="input_zip_path"):
             block(input_path=str(tmp_path / "in.txt"), output_path=str(output), input_zip_path=str(tmp_path / "missing.zip"), properties=properties)
-
-
-OLD_CONSTRUCTOR = '''from typing import Optional
-
-
-class Block(BiobbObject):
-    """{docstring}"""
-
-    def __init__(self, input_path: str, output_path: str, input_zip_path: Optional[str] = None,
-                 properties: Optional[dict] = None, **kwargs) -> None:
-        properties = properties or {{}}
-
-        # Call parent class constructor
-        super().__init__(properties)
-        self.locals_var_dict = locals().copy()
-
-        # Input/Output files
-        self.io_dict = {{
-            "in": {{"input_path": input_path, "input_zip_path": input_zip_path}},
-            "out": {{"output_path": output_path}}
-        }}
-
-        # Properties specific for BB
-        self.n = properties.get("n", 4)
-        self.names = list(properties.get('names', ['a', 'b']))
-        self.options = {{k: str(v) for k, v in properties.get("options", dict(x=1)).items()}}
-        self.label = properties.get("label")
-        self.binary_path = properties.get("binary_path", "tool")
-        self.properties = properties
-
-        # Specific
-        if input_zip_path:
-            self.unzipped = unzip(input_zip_path)
-        # Comment of a removed statement
-        self.locals_var_dict = locals()
-
-    def run(self) -> None:
-        pass
-'''
-
-MIGRATED_CONSTRUCTOR = '''from typing import Optional
-
-
-class Block(BiobbObject):
-    """{docstring}"""
-
-    def __init__(self, input_path: str, output_path: str, input_zip_path: Optional[str] = None,
-                 properties: Optional[dict] = None, **kwargs) -> None:
-        super().__init__(**locals())
-
-        # Properties specific for BB
-        self.names = list(self.names)
-        self.options = {{k: str(v) for k, v in self.options.items()}}
-
-        # Specific
-        if input_zip_path:
-            self.unzipped = unzip(input_zip_path)
-
-    def run(self) -> None:
-        pass
-'''
-
-
-def test_migrate_constructors():
-    source = OLD_CONSTRUCTOR.format(docstring=DOCSTRING)
-    migrated = MIGRATED_CONSTRUCTOR.format(docstring=DOCSTRING)
-    assert migrate_constructors(source) == (migrated, [])
-    # Migrated sources are not changed
-    assert migrate_constructors(migrated) == (migrated, [])
-    # super(Class, self) and properties=properties
-    for call in ("super(Block, self).__init__(properties)", "super().__init__(properties=properties)"):
-        assert migrate_constructors(source.replace("super().__init__(properties)", call)) == (migrated, [])
-    # A group without files can be missing
-    no_inputs = source.replace('"in": {"input_path": input_path, "input_zip_path": input_zip_path},\n', "")
-    documented_outputs = DOCSTRING.replace("        input_path (str): Input file. File type: input. Accepted formats: txt (edam:format_2330).\n", "").replace(
-        "        input_zip_path (str) (Optional): Input zip file. File type: input. Accepted formats: zip (edam:format_3987).\n", "")
-    assert "self.io_dict" not in migrate_constructors(no_inputs.replace(DOCSTRING, documented_outputs))[0]
-    # Only boilerplate
-    only = source[:source.index("        # Properties specific for BB")].rstrip() + "\n\n    def run(self) -> None:\n        pass\n"
-    assert migrate_constructors(only)[0].endswith("**kwargs) -> None:\n        super().__init__(**locals())\n\n    def run(self) -> None:\n        pass\n")
-
-
-def test_migrate_constructors_keeps_and_reports():
-    source = OLD_CONSTRUCTOR.format(docstring=DOCSTRING)
-    # Default of the code that is not the one of the docstring: kept
-    changed = source.replace('properties.get("n", 4)', 'properties.get("n", 5)')
-    migrated, manual = migrate_constructors(changed)
-    assert '        self.n = self.properties.get("n", 5)\n' in migrated
-    assert len(manual) == 1 and "Block property n: the default of the code (5) is not the one of the docstring (4)" in manual[0]
-    # Same value of another type
-    assert "not the one of the docstring" in migrate_constructors(source.replace('properties.get("n", 4)', 'properties.get("n", 4.0)'))[1][0]
-    # Not documented, and properties of BiobbObject: kept as self.properties.get()
-    extra = source.replace("        self.properties = properties\n",
-                           "        self.internal = properties.get('internal', 'x')\n        self.keep = properties.get('remove_tmp', True)\n")
-    migrated, manual = migrate_constructors(extra)
-    assert "        self.internal = self.properties.get('internal', 'x')\n        self.keep = self.properties.get('remove_tmp', True)\n" in migrated
-    assert len(manual) == 2 and "internal is not documented" in manual[0] and "remove_tmp, a property of BiobbObject" in manual[1]
-    # Other uses of properties
-    uses = source.replace("        self.properties = properties\n", "        configure(self, properties)\n")
-    assert "        configure(self, self.properties)\n" in migrate_constructors(uses)[0]
-    # A property read after the block changed its attribute is not the attribute
-    after = source.replace("        self.properties = properties\n", "        self.n = 7\n        self.m = properties.get('n', 4)\n")
-    assert "        self.n = 7\n        self.m = self.properties.get('n', 4)\n" in migrate_constructors(after)[0]
-    # Also inside an if or a loop that assigns the attribute
-    branch = source.replace("        self.properties = properties\n", "        if x:\n            self.n = 7\n            self.m = properties.get('n', 4)\n")
-    assert "            self.n = 7\n            self.m = self.properties.get('n', 4)\n" in migrate_constructors(branch)[0]
-    # Docstring default that is not a literal
-    unquoted = source.replace('("tool")', "(tool)")
-    migrated, manual = migrate_constructors(unquoted)
-    assert '        self.binary_path = self.properties.get("binary_path", "tool")\n' in migrated
-    assert len(manual) == 1 and "binary_path property in the docstring of Block is not a Python literal: (tool)" in manual[0]
-    # io_dict that is not the documented arguments: kept
-    io_dict = source.replace('"input_zip_path": input_zip_path', '"input_zip_path": input_zip_path, "extra": "x"')
-    migrated, manual = migrate_constructors(io_dict)
-    assert '"extra": "x"' in migrated and "super().__init__(**locals())" in migrated
-    assert len(manual) == 1 and "Block.io_dict is not the documented input and output arguments" in manual[0]
-
-
-def test_migrate_constructors_that_can_not_be_migrated():
-    source = OLD_CONSTRUCTOR.format(docstring=DOCSTRING)
-    # Statements before super().__init__()
-    before = source.replace("        properties = properties or {}\n", "        properties = properties or {}\n        self.x = 1\n")
-    migrated, manual = migrate_constructors(before)
-    assert migrated == before and len(manual) == 1
-    assert "Block.__init__(): statements before super().__init__(properties): BiobbObject.__init__ must be the first statement" in manual[0]
-    # A docstring that BiobbObject can not read: ie: an intermediate class
-    base = 'class Base(BiobbObject):\n    """Base class."""\n\n    def __init__(self, properties=None, **kwargs):\n' \
-           '        super().__init__(properties)\n        self.binary_path = properties.get("binary_path", "tool")\n'
-    migrated, manual = migrate_constructors(base)
-    assert migrated == base and len(manual) == 1 and "the docstring of Base has no Args" in manual[0]
-    # Other classes and files that can not be parsed
-    other = "class Thread:\n    def __init__(self, target):\n        super().__init__()\n        self.target = target\n"
-    assert migrate_constructors(other) == (other, [])
-    assert migrate_constructors("x = (") == ("x = (", [])
-
-
-def test_migrate_main_runs_both_passes(tmp_path, capsys):
-    source = OLD_CONSTRUCTOR.format(docstring=DOCSTRING).replace("    def run(self) -> None:\n        pass\n", (
-        "    @launchlogger\n    def launch(self) -> int:\n        if self.check_restart():\n            return 0\n"
-        "        self.stage_files()\n        self.run_biobb()\n        self.copy_to_host()\n        self.remove_tmp_files()\n"
-        "        return self.return_code\n"))
-    (tmp_path / "block.py").write_text(source)
-    assert main([str(tmp_path)]) == 0
-    migrated = (tmp_path / "block.py").read_text()
-    assert "super().__init__(**locals())" in migrated and "    def run(self) -> None:\n        self.run_biobb()\n" in migrated
-    assert "1 files migrated, 0 to review by hand" in capsys.readouterr().out
