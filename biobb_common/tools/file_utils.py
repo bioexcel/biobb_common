@@ -422,6 +422,18 @@ def check_properties(obj: object, properties: dict, reserved_properties: Optiona
         )
 
 
+def str_to_list(value: Optional[Union[str, typing.Iterable]], item_type: Optional[typing.Callable] = None) -> list:
+    """Go from a list property given as a list, a string or None to a list: the string is split at its commas,
+    or at its spaces if it has none, and each item goes through ``item_type`` if given (ie: ``int``)."""
+    if value is None:
+        items: list = []
+    elif isinstance(value, str):
+        items = [item.strip() for item in value.split("," if "," in value else " ") if item.strip()]
+    else:
+        items = list(value)
+    return [item_type(item) for item in items] if item_type else items
+
+
 def create_name(
     path: Optional[Union[str, Path]] = None, prefix: Optional[str] = None,
     step: Optional[str] = None, name: Optional[str] = None
