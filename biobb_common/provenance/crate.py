@@ -205,7 +205,7 @@ def environment_label(environment: dict[str, Any]) -> str:
 
 def _add_parameter_set(crate: ROCrate, action_id: str, parameter_set: ParameterSet):
     """Add the parameters read from a parameter file: one PropertyValue named as the file,
-    with the parameters as valueReference. Input files are linked with subjectOf."""
+    with the parameters as valueReference. Input files and output logs are linked with subjectOf."""
     group_id = f"{action_id}-{_slug(parameter_set.name)}"
     values = [
         crate.add(ContextEntity(crate, f"{group_id}-{_slug(name)}", properties={"@type": "PropertyValue", "name": name, "value": value}))
@@ -215,11 +215,15 @@ def _add_parameter_set(crate: ROCrate, action_id: str, parameter_set: ParameterS
     if parameter_set.regenerated:
         # The file of the previous execution was not kept: the parameters are the ones of the current properties
         origin = "generated again by the building block from its properties, because the execution was skipped by the restart property"
+    description = f"Parameters of the {parameter_set.file_format} file {parameter_set.name}, {origin}."
+    if parameter_set.output:
+        description = (f"Build and run setup read from the {parameter_set.file_format} {parameter_set.name}, an output file: "
+                       "version, precision, SIMD, FFT and GPU libraries, hardware, ranks, threads, GPU tasks, domain decomposition and seed.")
     properties: dict[str, Any] = {
         "@type": "PropertyValue",
         "name": parameter_set.name,
-        "value": f"{len(values)} parameters",
-        "description": f"Parameters of the {parameter_set.file_format} file {parameter_set.name}, {origin}.",
+        "value": f"{len(values)} {'values' if parameter_set.output else 'parameters'}",
+        "description": description,
         "valueReference": single(values),
     }
     if parameter_set.path:

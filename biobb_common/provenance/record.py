@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from biobb_common.provenance.environment import execution_environment
-from biobb_common.provenance.parameters import ParameterSet, block_parameters, restart_parameters
+from biobb_common.provenance.parameters import ParameterSet, block_parameters, output_parameters, restart_parameters
 from biobb_common.provenance.quickhash import SAMPLE_SIZE, quickhash, quickhash_scheme, sha256
 from biobb_common.provenance.software import WrappedSoftware, wrapped_software
 from biobb_common.provenance.tracker import step_name
@@ -48,7 +48,7 @@ class BlockRecord:
     inputs: list[FileRecord] = field(default_factory=list)
     outputs: list[FileRecord] = field(default_factory=list)
     properties: dict[str, Any] = field(default_factory=dict)
-    # Parameters of the generated or input parameter files, ie: grompp.mdp
+    # Parameters of the generated or input parameter files, ie: grompp.mdp, and run setup read from the output logs, ie: md.log
     parameters: list[ParameterSet] = field(default_factory=list)
     command_line: Optional[str] = None
     container_image: Optional[str] = None
@@ -92,7 +92,7 @@ class BlockRecord:
             inputs=_file_records(obj, "in"),
             outputs=_file_records(obj, "out"),
             properties=_properties(obj),
-            parameters=restart_parameters(obj) if skipped else block_parameters(obj),
+            parameters=(restart_parameters(obj) if skipped else block_parameters(obj)) + output_parameters(obj),
             command_line=" ".join(map(str, obj.cmd)) if getattr(obj, "cmd", None) and not skipped else None,
             container_image=obj.container_image if getattr(obj, "container_path", None) else None,
             container_runtime=Path(obj.container_path).name if getattr(obj, "container_path", None) else None,

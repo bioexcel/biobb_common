@@ -484,6 +484,28 @@ of the execution (``object``) named as the file, with its parameters as ``valueR
 Other ``in`` files (ie: tleap or cpptraj scripts) are not namelists and are not read. The values are
 numbers when possible, otherwise text (ie: ``ref_t = "300 300"``).
 
+GROMACS mdrun log
+~~~~~~~~~~~~~~~~~
+
+The ``md.log`` written by GROMACS mdrun (any output file of a block ending in ``.log`` whose first lines
+name GROMACS mdrun, ie: the ``output_log_path`` of Mdrun) records how the simulation was really run.
+Its values are recorded as one more ``PropertyValue`` of the execution, named as the log and linked
+to it with ``subjectOf``:
+
+- **Build**: GROMACS version, precision, MPI library, OpenMP support, GPU support, SIMD instructions,
+  CPU and GPU FFT libraries, compilers and C++ flags, CUDA, SYCL, HIP or OpenCL versions and PLUMED support.
+- **Run setup**: the hardware and GPUs detected, the GPU task mapping (ie: ``PP:0,PME:0``) and what
+  runs on the GPU (short-range, PME, update), MPI ranks, OpenMP threads, domain decomposition grid,
+  separate PME ranks, dynamic load balancing, the ``nstlist`` and ``rlist`` chosen by mdrun and the
+  checkpoint a continued run was read from.
+- **Seed**: the ``ld-seed`` of the tpr. When the mdp says ``ld-seed = -1``, grompp chooses one and the
+  ``grompp.mdp`` only has the -1; this is the seed really used.
+
+The log is read line by line. A run continued from a checkpoint appends a new header to the same log:
+the values of the last one are kept. Absolute paths are replaced by their file name and the hostname
+of the log is not recorded (see ``provenance_user_host``). The log itself is not copied, it is an output
+of the step with its checksum.
+
 How it is recorded
 ------------------
 

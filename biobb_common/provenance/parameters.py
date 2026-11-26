@@ -27,6 +27,8 @@ class ParameterSet:
     path: Optional[Path] = None
     # Generated again from the properties, because the execution was skipped by the restart property
     regenerated: bool = False
+    # Read from an output file of the block (ie: the md.log of mdrun), not from a parameter file
+    output: bool = False
 
 
 def parse_mdp(text: str) -> dict[str, Value]:
@@ -84,6 +86,141 @@ def parse_file(path: Union[str, Path], generated: bool = False) -> Optional[Para
         return None
     return ParameterSet(name=path.name, file_format=file_format, generated=generated, values=values,
                         path=None if generated else path.resolve())
+
+
+# Values of the build block of the md.log header ("GROMACS version:" to the first empty line) that are recorded.
+# Older versions call the CPU FFT library "FFT library".
+MDRUN_BUILD_KEYS = {
+    "GROMACS version": "GROMACS version", "Precision": "Precision", "MPI library": "MPI library", "OpenMP support": "OpenMP support",
+    "GPU support": "GPU support", "SIMD instructions": "SIMD instructions", "CPU FFT library": "CPU FFT library",
+    "FFT library": "CPU FFT library", "GPU FFT library": "GPU FFT library", "Multi-GPU FFT": "Multi-GPU FFT",
+    "C compiler": "C compiler", "C++ compiler": "C++ compiler", "C++ compiler flags": "C++ compiler flags",
+    "CUDA compiler": "CUDA compiler", "CUDA compiler flags": "CUDA compiler flags", "CUDA driver": "CUDA driver",
+    "CUDA runtime": "CUDA runtime", "SYCL version": "SYCL version", "SYCL compiler": "SYCL compiler",
+    "HIP compiler": "HIP compiler", "HIP driver/runtime": "HIP driver/runtime", "OpenCL version": "OpenCL version",
+    "Plumed support": "Plumed support",
+}
+# (pattern, name, value) of the lines of the run setup, between the header and "Started mdrun". The value
+# is a group number or a format of the groups. The last match wins: restarts append a new setup to the log.
+MDRUN_SETUP_LINES = [
+    (re.compile(r"^Running on (.+)$"), "Hardware", 1),
+    (re.compile(r"^\s+(#\d+: .+)$"), "GPUs detected", 1),
+    (re.compile(r"^\s+(PP:\S*(?:,PME:\S*)?|PME:\S*)\s*$"), "GPU task mapping", 1),
+    (re.compile(r"^(PP tasks will do .+ on the GPU)"), "GPU tasks: PP", 1),
+    (re.compile(r"^(PME tasks will do .+ on the GPU)"), "GPU tasks: PME", 1),
+    (re.compile(r"^Using (\d+) MPI (thread|process)"), "MPI ranks", "{1} ({2})"),
+    (re.compile(r"^Using (\d+) OpenMP threads?( per \w+ \w+)?"), "OpenMP threads", "{1}{2}"),
+    (re.compile(r"^Domain decomposition grid (\d+ x \d+ x \d+), separate PME ranks (\d+)"), "Domain decomposition grid", 1),
+    (re.compile(r"^Domain decomposition grid (\d+ x \d+ x \d+), separate PME ranks (\d+)"), "Separate PME ranks", 2),
+    (re.compile(r"^Dynamic load balancing: (\S+)"), "Dynamic load balancing", 1),
+    (re.compile(r"^Changing nstlist from \d+ to (\d+), rlist from \S+ to ([^\s,]+)"), "nstlist", 1),
+    (re.compile(r"^Changing nstlist from \d+ to (\d+), rlist from \S+ to ([^\s,]+)"), "rlist", 2),
+    (re.compile(r"^Updating coordinates and applying constraints on the (GPU)"), "Update", 1),
+    (re.compile(r"^Reading checkpoint file (\S+)"), "Checkpoint read", 1),
+]
+# Values of the "Input Parameters:" dump of the md.log (from the tpr): the seed chosen by grompp
+# when the mdp says -1, and the nstlist of the mdp if mdrun did not change it
+MDRUN_INPUT_KEYS = {"ld-seed": "ld-seed", "ld_seed": "ld-seed", "nstlist": "nstlist"}
+
+
+def is_mdrun_log(path: Union[str, Path]) -> bool:
+    """Return True if a file is the log of GROMACS mdrun: its first 4 KB name gmx mdrun or mdrun_mpi."""
+    try:
+        with open(path, "rb") as handle:
+            head = handle.read(4096).decode(errors="replace")
+    except OSError:
+        return False
+    return "GROMACS" in head and "mdrun" in head
+
+
+def parse_mdrun_log(lines) -> dict[str, Value]:
+    """Return the build and the run setup of GROMACS mdrun from the lines of its log (md.log): version,
+    precision, SIMD, FFT and GPU libraries, compilers, hardware, GPU tasks, MPI ranks and OpenMP threads,
+    domain decomposition, final nstlist and the ld-seed of the tpr. The log is read line by line (it can be
+    large) and the last run setup is kept: runs continued from a checkpoint append a new one to the log.
+    Absolute paths are replaced by their file name, the hostname is not recorded."""
+    values: dict[str, Value] = {}
+    section = None
+    input_values: dict[str, Value] = {}
+    for line in lines:
+        line = line.rstrip("\n")
+        if line.startswith("GROMACS version:"):
+            # New run: the values of the previous one are discarded
+            values, input_values, section = {}, {}, "build"
+        if section == "build":
+            if not line.strip():
+                section = "setup"
+                continue
+            key, _, value = line.partition(":")
+            if key.strip() in MDRUN_BUILD_KEYS and value.strip():
+                value = value.strip()
+                if key.strip() == "GROMACS version":
+                    value = value.removeprefix("VERSION ").strip()
+                values[MDRUN_BUILD_KEYS[key.strip()]] = " ".join(_without_paths(value).split())
+            continue
+        if section is None:
+            continue
+        if line.startswith("Started mdrun"):
+            section = "run"
+            continue
+        if section == "run":
+            continue
+        if line.startswith("Input Parameters:"):
+            section = "input"
+            continue
+        if section == "input":
+            key, equal, value = line.partition("=")
+            if equal and line.startswith("   ") and not line.startswith("    "):
+                if key.strip() in MDRUN_INPUT_KEYS:
+                    input_values[MDRUN_INPUT_KEYS[key.strip()]] = _value(value)
+                continue
+            if line.strip() and not line.startswith(" "):
+                section = "setup"
+            else:
+                continue
+        for pattern, name, group in MDRUN_SETUP_LINES:
+            match = pattern.search(line)
+            if match:
+                value = group.format(*([None] + [g or "" for g in match.groups()])) if isinstance(group, str) else match.group(group)
+                if name == "GPUs detected" and name in values and value not in str(values[name]):
+                    value = f"{values[name]}; {value}"
+                if name == "MPI ranks":
+                    value = value.replace("(thread)", "(thread-MPI)").replace("(process)", "(MPI)")
+                values[name] = _value(_without_paths(value.strip()))
+    for name, value in input_values.items():
+        values.setdefault(name, value)
+    return values
+
+
+def parse_mdrun_log_file(path: Union[str, Path]) -> Optional[ParameterSet]:
+    """Return the build and run setup of a GROMACS mdrun log file, None if it is not one or has no values."""
+    path = Path(path)
+    if not path.is_file() or not is_mdrun_log(path):
+        return None
+    try:
+        with open(path, errors="replace") as handle:
+            values = parse_mdrun_log(handle)
+    except OSError:
+        return None
+    if not values:
+        return None
+    return ParameterSet(name=path.name, file_format="GROMACS mdrun log", generated=False, values=values, path=path.resolve(), output=True)
+
+
+def output_parameters(obj) -> list[ParameterSet]:
+    """Return the run setup read from the output logs of a block: the md.log of GROMACS mdrun
+    (Mdrun, GromppMdrun and any block whose output file is an mdrun log). Errors are logged."""
+    from biobb_common.provenance.record import file_paths
+    parameter_sets = []
+    try:
+        for path in file_paths(obj, "out").values():
+            if isinstance(path, (str, Path)) and path and str(path).lower().endswith(".log"):
+                parameter_set = parse_mdrun_log_file(path)
+                if parameter_set:
+                    parameter_sets.append(parameter_set)
+    except Exception as error:
+        fu.log(f"WARNING: Provenance could not read the output logs: {error}", obj.out_log, obj.global_log)
+    return parameter_sets
 
 
 def capture_parameters(obj) -> None:
@@ -199,6 +336,11 @@ def _strip_comment(line: str) -> str:
         elif char == "!":
             return line[:index]
     return line
+
+
+def _without_paths(text: str) -> str:
+    """Return a text with its absolute paths replaced by their file name, ie: the compiler of the build."""
+    return re.sub(r"(?<![\w.])/(?:[^\s/;:,]+/)+([^\s/;:,]+)", r"\1", text)
 
 
 def _value(text: str) -> Value:
