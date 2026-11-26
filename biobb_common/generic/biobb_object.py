@@ -12,7 +12,7 @@ import sys
 import warnings
 import argparse
 from logging import Logger
-from pathlib import Path, PurePath
+from pathlib import Path, PurePosixPath
 from pydoc import locate
 from sys import platform
 from contextlib import contextmanager
@@ -36,8 +36,7 @@ class BiobbObject:
             * **io_dict** (*dict*) - ({}) Input/Output files dictionary, built from the documented arguments, NOT read from the dictionary.
             * **container_path** (*str*) - (None)  Path to the binary executable of your container.
             * **container_image** (*str*) - (None) Container Image identifier. For Singularity/Apptainer, a local image file or a URL/registry reference; references are pulled once to $BIOBB_SINGULARITY_DIR (default ~/.biobb/singularity) and reused.
-            * **container_volume_path** (*str*) - ("/data") Path to an internal directory in the container.
-            * **container_working_dir** (*str*) - (None) Path to the internal CWD in the container.
+            * **container_volume_path** (*str*) - ("/data") Path to an internal directory in the container: the sandbox is mounted there and the command runs in it.
             * **container_user_id** (*str*) - (None) User number id to be mapped inside the container.
             * **container_shell_path** (*str*) - ("/bin/bash -c") Path to the binary executable of the container shell.
             * **container_generic_command** (*str*) - ("run") Which command typically run or exec will be used to execute your image.
@@ -45,7 +44,6 @@ class BiobbObject:
             * **sandbox_path** (*str*) - ("./") [WF property] Parent path to the sandbox directory.
             * **disable_sandbox** (*bool*) - (False) Disable the use of temporal unique directories aka sandbox. Only for local execution.
             * **global_properties_list** (*list*) - ([]) list of global properties.
-            * **chdir_sandbox** (*bool*) - (False) Change directory to the sandbox using just file names in the command line. Only for local execution.
             * **binary_path** (*str*) - ('') Path to the binary executable.
             * **disable_logs** (*bool*) - (False) Disable the logs.
             * **global_log** (*Logger object*) - (None) Log from the main workflow.
@@ -113,7 +111,6 @@ class BiobbObject:
         self.container_path: Optional[str] = properties.get("container_path")
         self.container_image: str = properties.get("container_image", '')
         self.container_volume_path: str = properties.get("container_volume_path", "/data")
-        self.container_working_dir: Optional[str] = properties.get("container_working_dir")
         self.container_user_id: Optional[str] = properties.get("container_user_id")
         self.container_shell_path: str = properties.get("container_shell_path", "/bin/bash -c")
         self.container_generic_command: str = properties.get("container_generic_command", "run")
@@ -125,7 +122,6 @@ class BiobbObject:
 
         # Properties common in all BB
         self.global_properties_list: list[str] = properties.get("global_properties_list", [])
-        self.chdir_sandbox: bool = properties.get("chdir_sandbox", False)
         # The binary of each block, documented in its docstring
         self.binary_path: str = properties.get("binary_path", self._doc_default("binary_path") if "binary_path" in self.doc_properties_dict else '')
         self.disable_logs: bool = properties.get("disable_logs", False)
@@ -326,26 +322,16 @@ class BiobbObject:
                     # Skip optional files not set
                     continue
                 file_path = Path(file_path)
-                # Assign INTERNAL PATH to IN/OUT files
-                if file_path.exists() or io == "out":
-                    if io == "in":
-                        fu.log(f"Copy to stage: {file_path} --> {unique_dir.split('/')[-1]}", self.out_log)
-                        doc = self.doc_arguments_dict.get(file_ref)
-                        if doc and doc['type'] == 'dir' and file_path.suffix != '.zip':
-                            shutil.copytree(file_path, os.path.join(unique_dir, file_path.name))
-                        else:
-                            shutil.copy2(file_path, unique_dir)
-                    # Container
-                    if self.container_path:
-                        self.stage_io_dict[io][file_ref] = os.path.join(self.container_volume_path, file_path.name)
-                    # Local
+                if io == "in" and file_path.exists():
+                    fu.log(f"Copy to stage: {file_path} --> {unique_dir.split('/')[-1]}", self.out_log)
+                    doc = self.doc_arguments_dict.get(file_ref)
+                    if doc and doc['type'] == 'dir' and file_path.suffix != '.zip':
+                        shutil.copytree(file_path, os.path.join(unique_dir, file_path.name))
                     else:
-                        self.stage_io_dict[io][file_ref] = os.path.join(unique_dir, file_path.name)
-                        if self.chdir_sandbox:
-                            self.stage_io_dict[io][file_ref] = file_path.name
-                elif io == "in":
-                    # Default IN files in GMXLIB path like gmx_solvate -> input_solvent_gro_path (spc216.gro)
-                    self.stage_io_dict[io][file_ref] = file_path.name
+                        shutil.copy2(file_path, unique_dir)
+                # The command runs in the sandbox (the container volume in containers): the files by name.
+                # Also the inputs that do not exist, ie: spc216.gro of GMXLIB in gmx_solvate
+                self.stage_io_dict[io][file_ref] = file_path.name
 
     def run(self) -> None:
         """Execute the tool wrapped by the building block. Implemented by every block and called by
@@ -406,9 +392,10 @@ class BiobbObject:
                 execution.return_value = self.return_code
             return execution.return_value
 
-    def create_cmd_line(self) -> None:
+    def create_cmd_line(self, cwd: Optional[Union[str, Path]] = None) -> None:
         """ The method modifies the `self.cmd` attribute in-place to contain the final
-        command line that will be executed based on the container type. """
+        command line that will be executed based on the container type. In a container the
+        command runs in container_volume_path (the sandbox), or in its subfolder **cwd**. """
         # Not documented and not listed option, only for devs
         if self.dev:
             fu.log(f"Adding development options: {self.dev}",
@@ -417,6 +404,7 @@ class BiobbObject:
 
         # Containers
         host_volume: str = str(self.stage_io_dict.get("unique_dir", ''))
+        working_dir = str(PurePosixPath(self.container_volume_path, self.staged_path(cwd))) if cwd else self.container_volume_path
         self.container_path = self.container_path or ""
         # Singularity
         if self.container_path.endswith("singularity") or self.container_path.endswith("apptainer"):
@@ -442,9 +430,9 @@ class BiobbObject:
                 "-e",
             ]
 
-            if self.container_working_dir:
-                singularity_cmd.append("--pwd")
-                singularity_cmd.append(self.container_working_dir)
+            # The command runs in the sandbox
+            singularity_cmd.append("--pwd")
+            singularity_cmd.append(working_dir)
 
             if self.env_vars_dict:
                 singularity_cmd.append("--env")
@@ -488,10 +476,10 @@ class BiobbObject:
                 for env_var_name, env_var_value in self.env_vars_dict.items():
                     docker_cmd.append("-e")
                     docker_cmd.append(f"{env_var_name}='{env_var_value}'")
-            if self.container_working_dir:
-                docker_cmd.append("-w")
-                docker_cmd.append(self.container_working_dir)
             if self.container_volume_path:
+                # The command runs in the sandbox
+                docker_cmd.append("-w")
+                docker_cmd.append(working_dir)
                 docker_cmd.append("-v")
                 docker_cmd.append(host_volume + ":" + self.container_volume_path)
             if self.container_user_id:
@@ -524,10 +512,10 @@ class BiobbObject:
                 "-I",
                 self.container_image,
             ]
-            if self.container_working_dir:
-                pcocc_cmd.append("--cwd")
-                pcocc_cmd.append(self.container_working_dir)
             if self.container_volume_path:
+                # The command runs in the sandbox
+                pcocc_cmd.append("--cwd")
+                pcocc_cmd.append(working_dir)
                 pcocc_cmd.append("--mount")
                 pcocc_cmd.append(host_volume + ":" + self.container_volume_path)
             if self.container_user_id:
@@ -550,12 +538,12 @@ class BiobbObject:
             pass
             # fu.log('Not using any container', self.out_log, self.global_log)
 
-    def execute_command(self):
-
-        cwd = os.getcwd()
-        if self.chdir_sandbox:
-            os.chdir(self.stage_io_dict["unique_dir"])
-
+    def execute_command(self, cwd: Optional[Union[str, Path]] = None):
+        """Run ``self.cmd`` in the sandbox (the current directory without sandbox), or in **cwd**, a
+        folder inside it, and set ``self.return_code`` to its exit code."""
+        if cwd:
+            # ValueError if it is not in the sandbox
+            self.staged_path(cwd)
         self.return_code = cmd_wrapper.CmdWrapper(
             cmd=self.cmd,
             shell_path=self.shell_path,
@@ -564,20 +552,20 @@ class BiobbObject:
             global_log=self.global_log,
             env=self.env_vars_dict,
             timeout=self.timeout,
-            disable_logs=self.disable_logs
+            disable_logs=self.disable_logs,
+            cwd=str(cwd) if cwd else self.stage_io_dict.get("unique_dir"),
         ).launch()
-
-        if self.chdir_sandbox:
-            os.chdir(cwd)
 
         if self.raise_error and self.return_code != 0:
             fu.log(f"Command failed with exit code {self.return_code}, raising an exception (raise_error is enabled)",
                    self.out_log, self.global_log, level=logging.ERROR)
             raise subprocess.CalledProcessError(self.return_code, " ".join(self.cmd))
 
-    def run_biobb(self):
-        self.create_cmd_line()
-        self.execute_command()
+    def run_biobb(self, cwd: Optional[Union[str, Path]] = None) -> None:
+        """Run ``self.cmd``, locally or in the container, in the sandbox or in **cwd**: the host path
+        of a folder inside the sandbox, for tools that resolve their paths from the folder they run in."""
+        self.create_cmd_line(cwd)
+        self.execute_command(cwd)
 
     def copy_to_host(self):
         """Copy output files from the sandbox to the host system (from stage to out). Called by
@@ -642,18 +630,15 @@ class BiobbObject:
         return tmp_dir
 
     def staged_path(self, host_path: Union[str, Path]) -> str:
-        """Go from a host path inside the sandbox to the path the command uses (in the container,
-        or relative to the sandbox with ``chdir_sandbox``). ValueError if it is not in the sandbox."""
+        """Go from a host path inside the sandbox to the path the command uses, relative to the
+        sandbox (locally and in containers). ValueError if it is not in the sandbox."""
         unique_dir = self.stage_io_dict.get("unique_dir")
-        if not unique_dir or self.disable_sandbox or not (self.container_path or self.chdir_sandbox):
+        if not unique_dir or self.disable_sandbox:
             return str(host_path)
         try:
-            relative = Path(host_path).resolve().relative_to(Path(unique_dir).resolve())
+            return str(Path(host_path).resolve().relative_to(Path(unique_dir).resolve()))
         except ValueError:
             raise ValueError(f"{host_path} is not in the sandbox {unique_dir}: the command can not see it") from None
-        if self.container_path:
-            return str(PurePath(self.container_volume_path).joinpath(relative))
-        return str(relative)
 
     def remove_tmp_files(self):
         """Remove the files of self.tmp_files (the sandbox and the temporary files of the block)

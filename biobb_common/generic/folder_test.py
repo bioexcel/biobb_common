@@ -52,11 +52,12 @@ class FolderTest(BiobbObject):
 
     def run(self) -> None:
         """Execute the :class:`FolderTest <biobb_haddock.haddock.folder_test>` object."""
-        sandbox_output_folder = self.stage_io_dict["out"]["output_folder"]
+        sandbox_output_folder = self.sandbox_file("output_folder")
         os.makedirs(sandbox_output_folder, exist_ok=True)
         # Just move the input files to the output
-        if self.stage_io_dict["in"].get("input_folder") and self.stage_io_dict["in"]["input_folder"] != sandbox_output_folder:
-            shutil.copytree(self.stage_io_dict["in"]["input_folder"],
+        sandbox_input_folder = self.sandbox_file("input_folder")
+        if sandbox_input_folder and sandbox_input_folder != sandbox_output_folder:
+            shutil.copytree(sandbox_input_folder,
                             sandbox_output_folder+'/prev',
                             dirs_exist_ok=True)
         fu.log('Directory contents: ' + str(os.listdir(sandbox_output_folder)), self.out_log, self.global_log)

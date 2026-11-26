@@ -21,7 +21,8 @@ class CmdWrapper:
                  global_log: Optional[logging.Logger] = None,
                  env: Optional[dict] = None,
                  timeout: Optional[int] = None,
-                 disable_logs: Optional[bool] = None) -> None:
+                 disable_logs: Optional[bool] = None,
+                 cwd: Optional[Union[str, Path]] = None) -> None:
 
         self.cmd = cmd
         self.shell_path = shell_path
@@ -31,6 +32,8 @@ class CmdWrapper:
         self.env = env
         self.timeout = timeout
         self.disable_logs = disable_logs
+        # Directory where the command runs, the current one if None
+        self.cwd = cwd
 
     def log_output(self, exit_code: str, command: str, out: Optional[bytes] = None, err: Optional[bytes] = None, timeout: Optional[str] = None,
                    out_log: Optional[logging.Logger] = None, err_log: Optional[logging.Logger] = None, global_log: Optional[logging.Logger] = None) -> None:
@@ -60,10 +63,11 @@ class CmdWrapper:
 
     def launch(self) -> int:
         cmd = " ".join(self.cmd)
+        where = f" in {self.cwd}" if self.cwd else ""
         if self.out_log:
-            self.out_log.info(f'Launching command (it may take a while): {cmd}')
+            self.out_log.info(f'Launching command{where} (it may take a while): {cmd}')
         elif not self.disable_logs:
-            print(f"\ncmd_wrapper command print: {cmd}")
+            print(f"\ncmd_wrapper command print{where}: {cmd}")
 
         new_env = {**os.environ.copy(), **self.env} if self.env else os.environ.copy()
         process = subprocess.Popen(cmd,
@@ -71,7 +75,8 @@ class CmdWrapper:
                                    stderr=subprocess.PIPE,
                                    shell=True,
                                    executable=self.shell_path,
-                                   env=new_env)
+                                   env=new_env,
+                                   cwd=self.cwd)
         try:
             out, err = process.communicate(timeout=self.timeout)
         except subprocess.TimeoutExpired:

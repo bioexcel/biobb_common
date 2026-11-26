@@ -48,7 +48,6 @@ You can set properties using dictionary-style operations:
     # Set multiple properties at once
     biobb_global_properties.update({
         'container_volume_path': '/data',
-        'container_working_dir': '/tmp',
         'disable_logs': False
     })
 
@@ -112,8 +111,7 @@ Set container settings once for all building blocks:
     biobb_global_properties.update({
         'container_path': '/usr/bin/singularity',
         'container_image': 'biocontainers/gromacs:2021.1--h_fbb9dd7_1',
-        'container_volume_path': '/data',
-        'container_working_dir': '/tmp'
+        'container_volume_path': '/data'
     })
 
 Workflow-wide Settings

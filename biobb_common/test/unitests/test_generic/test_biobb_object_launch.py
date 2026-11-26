@@ -61,7 +61,7 @@ class StepsFolderTest(FolderTest):
 
     def run(self) -> None:
         self.steps.append("run")
-        self.staged_in_run = os.path.isdir(self.stage_io_dict["in"]["input_folder"])
+        self.staged_in_run = os.path.isdir(self.sandbox_file("input_folder"))
         super().run()
 
     def copy_to_host(self) -> None:
@@ -88,7 +88,7 @@ class StdinFolderTest(FolderTest):
         super().stage_files()
 
     def run(self) -> None:
-        self.staged_stdin = Path(self.stage_io_dict["in"]["stdin_file_path"]).read_text()
+        self.staged_stdin = Path(self.sandbox_file("stdin_file_path")).read_text()
         self.tmp_files.append(self.io_dict["in"]["stdin_file_path"])
         super().run()
 
@@ -120,10 +120,20 @@ class EarlyReturnFolderTest(StepsFolderTest):
 
     def run(self) -> None:
         self.steps.append("run")
-        os.makedirs(self.stage_io_dict["out"]["output_folder"])
+        os.makedirs(self.sandbox_file("output_folder"))
         if self.n:
             return
         raise AssertionError("not reached")
+
+
+class CommandFolderTest(FolderTest):
+    """FolderTest that runs a command on the staged files: it lists the input folder in the output folder."""
+    __doc__ = FolderTest.__doc__
+
+    def run(self) -> None:
+        output_folder, input_folder = self.stage_io_dict["out"]["output_folder"], self.stage_io_dict["in"]["input_folder"]
+        self.cmd = ["mkdir", output_folder, "&&", "ls", input_folder, ">", f"{output_folder}/listing.txt"]
+        self.run_biobb()
 
 
 class FailingCopyFolderTest(FolderTest):
@@ -212,7 +222,59 @@ class TestBiobbObjectLaunch():
         assert f"Temporary files kept after the error: {sandbox}" in "".join(p.read_text() for p in (tmp_path / "step").glob("*log*.out"))
         assert not (tmp_path / "output_folder").exists()
 
-    @pytest.mark.parametrize("properties", [{}, {"chdir_sandbox": True}, {"container_path": "docker"}])
+    @pytest.mark.parametrize("properties", [{}, {"container_path": "docker"}])
+    def test_stage_files(self, tmp_path, properties):
+        """The inputs are copied to the sandbox and the command uses the files by name, locally and in containers."""
+        block = FolderTest(properties={**self.properties, **properties, "sandbox_path": str(tmp_path)},
+                           input_folder=self.paths["input_folder"], output_folder=str(tmp_path / "output_folder"))
+        block.stage_files()
+        sandbox = Path(block.stage_io_dict["unique_dir"])
+        assert block.stage_io_dict["in"] == {"input_folder": "input_folder"} and block.stage_io_dict["out"] == {"output_folder": "output_folder"}
+        assert (sandbox / "input_folder" / "file2.txt").is_file()
+
+    def test_command_runs_in_the_sandbox(self, tmp_path):
+        """The command runs in the sandbox, where it finds the staged files, and the current directory does not change."""
+        cwd = os.getcwd()
+        block = CommandFolderTest(properties={**self.properties, "remove_tmp": False, "path": str(tmp_path / "step"), "sandbox_path": str(tmp_path)},
+                                  input_folder=self.paths["input_folder"], output_folder=str(tmp_path / "output_folder"))
+        assert block.launch() == 0
+        assert os.getcwd() == cwd
+        assert (tmp_path / "output_folder" / "listing.txt").read_text().split() == sorted(os.listdir(self.paths["input_folder"]))
+        sandbox = block.stage_io_dict["unique_dir"]
+        assert f"Launching command in {sandbox} (it may take a while): mkdir output_folder" in "".join(p.read_text() for p in (tmp_path / "step").glob("*log*.out"))
+
+    @pytest.mark.parametrize("container_path, expected", [("docker", ["-w", "/data", "-v", "{sandbox}:/data"]),
+                                                          ("singularity", ["--pwd", "/data", "--bind", "{sandbox}:/data"]),
+                                                          ("pcocc", ["--cwd", "/data", "--mount", "{sandbox}:/data"])])
+    def test_container_runs_in_the_sandbox(self, tmp_path, monkeypatch, container_path, expected):
+        """The container mounts the sandbox in container_volume_path and runs the command there."""
+        monkeypatch.setattr(fu, "get_singularity_image", lambda container_image, **kwargs: container_image)
+        block = FolderTest(properties={**self.properties, "container_path": container_path, "container_image": "image",
+                                       "sandbox_path": str(tmp_path)}, output_folder=str(tmp_path / "output_folder"))
+        block.stage_files()
+        block.cmd = ["ls", block.stage_io_dict["out"]["output_folder"]]
+        block.create_cmd_line()
+        sandbox = block.stage_io_dict["unique_dir"]
+        expected = [item.format(sandbox=sandbox) for item in expected]
+        start = block.cmd.index(expected[0])
+        assert block.cmd[start:start + 4] == expected
+        assert block.cmd[-1].strip('\\"') == "ls output_folder"
+
+    def test_command_runs_in_a_sandbox_folder(self, tmp_path):
+        """run_biobb(cwd=) runs the command in a folder of the sandbox, and in the same folder of the container volume."""
+        block = FolderTest(properties={**self.properties, "sandbox_path": str(tmp_path)}, output_folder=str(tmp_path / "output_folder"))
+        block.stage_files()
+        run_dir = block.create_tmp_dir()
+        block.cmd = ["pwd", ">", "here.txt"]
+        block.run_biobb(cwd=run_dir)
+        assert block.return_code == 0 and (Path(run_dir) / "here.txt").read_text().strip() == str(Path(run_dir).resolve())
+        with pytest.raises(ValueError, match="is not in the sandbox"):
+            block.run_biobb(cwd=str(tmp_path))
+        block.container_path, block.container_image, block.cmd = "docker", "image", ["pwd"]
+        block.create_cmd_line(cwd=run_dir)
+        assert block.cmd[block.cmd.index("-w") + 1] == f"/data/{Path(run_dir).name}"
+
+    @pytest.mark.parametrize("properties", [{}, {"container_path": "docker"}])
     def test_sandbox_file(self, tmp_path, properties):
         """The path on the host of a staged file, whatever path the command uses."""
         block = FolderTest(properties={**self.properties, **properties, "sandbox_path": str(tmp_path)},
@@ -223,9 +285,8 @@ class TestBiobbObjectLaunch():
         assert block.sandbox_file("input_folder") == str(sandbox / Path(self.paths["input_folder"]).name)
         assert Path(block.sandbox_file("input_folder")).is_dir()
 
-    @pytest.mark.parametrize("properties, expected", [({}, "{sandbox}/{name}"), ({"chdir_sandbox": True}, "{name}"),
-                                                      ({"container_path": "docker"}, "/data/{name}")])
-    def test_staged_path(self, tmp_path, properties, expected):
+    @pytest.mark.parametrize("properties", [{}, {"container_path": "docker"}])
+    def test_staged_path(self, tmp_path, properties):
         """create_tmp_file() and create_tmp_dir() in the sandbox, removed by remove_tmp_files(), and their path for the command."""
         block = FolderTest(properties={**self.properties, **properties, "remove_tmp": True, "sandbox_path": str(tmp_path)},
                            input_folder=self.paths["input_folder"], output_folder=str(tmp_path / "output_folder"))
@@ -235,11 +296,10 @@ class TestBiobbObjectLaunch():
         tmp_file = block.create_tmp_file(".in")
         assert Path(tmp_dir).parent == Path(sandbox) and Path(tmp_file).parent == Path(sandbox) and Path(tmp_dir).is_dir()
         name = f"{Path(tmp_dir).name}/leap.in"
-        assert block.staged_path(Path(tmp_dir) / "leap.in") == expected.format(sandbox=sandbox, name=name)
-        assert block.staged_path(block.sandbox_file("output_folder")) == expected.format(sandbox=sandbox, name="output_folder")
-        if properties:
-            with pytest.raises(ValueError, match="is not in the sandbox"):
-                block.staged_path(tmp_path / "elsewhere.in")
+        assert block.staged_path(Path(tmp_dir) / "leap.in") == name
+        assert block.staged_path(block.sandbox_file("output_folder")) == "output_folder"
+        with pytest.raises(ValueError, match="is not in the sandbox"):
+            block.staged_path(tmp_path / "elsewhere.in")
         block.remove_tmp_files()
         assert not Path(sandbox).exists()
 
