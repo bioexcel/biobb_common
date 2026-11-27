@@ -303,7 +303,10 @@ class BiobbObject:
     def stage_files(self):
         """Stage the input/output files in a temporal unique directory aka sandbox. Called by
         :meth:`launch` after :meth:`prepare` and before :meth:`run`. Blocks that do not use the
-        sandbox override it with an empty method."""
+        sandbox override it with an empty method.
+        ``stage_io_dict`` gets the file names relative to the sandbox, where the command runs (in a
+        container, in ``container_volume_path``), and ``unique_dir``, the absolute host path of the
+        sandbox. Without sandbox (disable_sandbox): the paths of ``io_dict`` and the absolute cwd."""
         if self.disable_sandbox:
             self.stage_io_dict = self.io_dict.copy()
             # If we are not using a sandbox, we use the current working directory as the unique directory
@@ -599,8 +602,9 @@ class BiobbObject:
                     shutil.copy2(sandbox_file_path, dest_path)
 
     def sandbox_file(self, file_ref: str) -> Optional[str]:
-        """Go from an argument name (ie: ``"output_x"``) to the host path of the staged file, for
-        Python code. Without sandbox it is the ``io_dict`` path; None for an optional file not given."""
+        """Go from an argument name (ie: ``"output_x"``) to the absolute host path of the staged
+        file, for Python code. Without sandbox it is the ``io_dict`` path as given (absolute or
+        relative to the cwd); None for an optional file not given."""
         if file_ref not in self.io_dict.get("in", {}) and file_ref not in self.io_dict.get("out", {}):
             raise KeyError(f"{file_ref} is not an input or output file of {type(self).__name__}")
         io = "out" if file_ref in self.io_dict.get("out", {}) else "in"
@@ -619,7 +623,8 @@ class BiobbObject:
 
     def create_tmp_file(self, extension: str) -> str:
         """Return a unique path ending with **extension** (the file is not created) in the sandbox,
-        or in ``sandbox_path`` when there is none. It is removed by :meth:`remove_tmp_files`."""
+        or in ``sandbox_path`` when there is none. It is removed by :meth:`remove_tmp_files`. The
+        path is absolute, unless there is no sandbox and ``sandbox_path`` is relative."""
         tmp_file = fu.create_unique_file_path(self._tmp_parent(), extension)
         self.tmp_files.append(tmp_file)
         return tmp_file
@@ -627,7 +632,8 @@ class BiobbObject:
     def create_tmp_dir(self, log: bool = False) -> str:
         """Create a folder with a unique name in the sandbox, or in ``sandbox_path`` when there is
         none, and return its path. It is removed by :meth:`remove_tmp_files`. With **log**, its
-        creation is written in the out_log."""
+        creation is written in the out_log. The path is absolute, unless there is no sandbox and
+        ``sandbox_path`` is relative."""
         tmp_dir = fu.create_unique_dir(self._tmp_parent(), "tmpdir_")
         if log:
             fu.log(f"Creating {tmp_dir} temporary folder", self.out_log)
@@ -635,8 +641,10 @@ class BiobbObject:
         return tmp_dir
 
     def staged_path(self, host_path: Union[str, Path]) -> str:
-        """Go from a host path inside the sandbox to the path the command uses, relative to the
-        sandbox (locally and in containers). ValueError if it is not in the sandbox."""
+        """Go from a host path inside the sandbox (absolute or relative to the cwd) to the path the
+        command uses: relative to the sandbox, locally and in containers. ValueError if it is not in
+        the sandbox. With disable_sandbox: relative to the cwd, or unchanged if it is outside the cwd;
+        unchanged in a block that does not stage its files."""
         unique_dir = self.stage_io_dict.get("unique_dir")
         if not unique_dir:
             return str(host_path)
