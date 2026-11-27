@@ -5,7 +5,7 @@ with open("README.md", "r") as fh:
 
 setuptools.setup(
     name="biobb_common",
-    version="5.3.3",
+    version="5.4.0",
     author="Biobb developers",
     author_email="pau.andrio@bsc.es",
     description="Biobb_common is the base package required to use the biobb packages.",
@@ -21,7 +21,7 @@ setuptools.setup(
     package_data={'biobb_common': ['py.typed']},
     install_requires=["pyyaml", "requests", "biopython", "jsonschema", "rocrate", "xxhash"],
     extras_require={"graph": ["graphviz"]},
-    python_requires='>=3.10',
+    python_requires='>=3.11',
     entry_points={
         "console_scripts": [
             "folder_test = biobb_common.generic.folder_test:FolderTest.main",
@@ -30,9 +30,9 @@ setuptools.setup(
     },
     classifiers=[
         "Development Status :: 5 - Production/Stable",
-        "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.13",
         "License :: OSI Approved :: Apache Software License",
         "Operating System :: MacOS :: MacOS X",
         "Operating System :: POSIX",

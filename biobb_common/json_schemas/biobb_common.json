@@ -4,9 +4,9 @@
     "github": "https://github.com/bioexcel/biobb_common",
     "readthedocs": "https://biobb-common.readthedocs.io/en/latest/",
     "conda": "https://anaconda.org/bioconda/biobb_common",
-    "docker": "https://quay.io/biocontainers/biobb_common:5.3.3--pyhdfd78af_0",
-    "singularity": "https://depot.galaxyproject.org/singularity/biobb_common:5.3.3--pyhdfd78af_0",
-    "version": "5.3.3",
+    "docker": "https://quay.io/biocontainers/biobb_common:5.4.0--pyhdfd78af_0",
+    "singularity": "https://depot.galaxyproject.org/singularity/biobb_common:5.4.0--pyhdfd78af_0",
+    "version": "5.4.0",
     "tools": [
         {
             "block": "FolderTest",
@@ -17,15 +17,17 @@
         }
     ],
     "dep_pypi": [
-        "install_requires=['pyyaml', 'requests', 'biopython', 'jsonschema']",
-        "python_requires='>=3.10'"
+        "install_requires=['pyyaml', 'requests', 'biopython', 'jsonschema', 'rocrate', 'xxhash']",
+        "python_requires='>=3.11'"
     ],
     "dep_conda": [
-        "python >=3.10",
+        "python >=3.11",
         "pyyaml",
         "requests",
         "biopython",
-        "jsonschema"
+        "jsonschema",
+        "rocrate",
+        "xxhash"
     ],
     "keywords": [
         "common"

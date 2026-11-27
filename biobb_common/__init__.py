@@ -1,6 +1,6 @@
 name = "biobb_common"
 __all__ = ["generic", "tools"]
-__version__ = "5.3.3"
+__version__ = "5.4.0"
 
 
 class BioBBGlobalProperties(dict):

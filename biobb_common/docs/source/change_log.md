@@ -1,6 +1,6 @@
 # Biobb_common ChangeLog
 
-## What's new in the next version (unreleased)?
+## What's new in version [5.4.0](https://github.com/bioexcel/biobb_common/releases/tag/v5.4.0)?
 
 This release moves the work that every building block used to repeat into `BiobbObject`: checking the inputs, the restart, copying the files to the sandbox and the outputs back, cleaning up and logging. Each block keeps only what is specific to its tool, so blocks are shorter, they all behave the same way, and a fix in biobb_common now reaches all of them. Workflows that create blocks and call `launch()` or the launcher functions need no changes. Blocks written for earlier versions do.
 
@@ -21,6 +21,7 @@ This release moves the work that every building block used to repeat into `Biobb
 * [FEATURE] Workflow provenance connects steps that are linked through the workflow script itself, such as a zip file built from the outputs of a step or a file edited between two steps. These links are inferred and marked as such.
 * [FIX] Singularity/Apptainer images given as a URL or registry reference failed to pull because of the name of the local file. They are now named after the full reference.
 * [FEATURE] Singularity/Apptainer images are pulled once into `$BIOBB_SINGULARITY_DIR` (default `~/.biobb/singularity`) and reused by every step and every run, including steps running in parallel, instead of being pulled into the working folder.
+* [UPDATE] Python 3.11 to 3.13: Python 3.10 is no longer supported.
 
 ## What's new in version [5.3.3](https://github.com/bioexcel/biobb_common/releases/tag/v5.3.3)?
 
