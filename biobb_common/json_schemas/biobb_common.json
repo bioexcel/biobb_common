@@ -27,7 +27,7 @@
         "biopython",
         "jsonschema",
         "rocrate",
-        "xxhash"
+        "python-xxhash"
     ],
     "keywords": [
         "common"
