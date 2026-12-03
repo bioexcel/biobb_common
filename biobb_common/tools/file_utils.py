@@ -11,7 +11,6 @@ import shutil
 import uuid
 import warnings
 import zipfile
-from sys import platform
 from pathlib import Path
 import typing
 from typing import Optional, Union
@@ -532,51 +531,6 @@ def copytree_new_files_only(source, destination):
                 shutil.copy2(src_file_path, dest_file_path)
 
 
-def copy_to_container(container_path: Optional[Union[str, Path]], container_volume_path: str,
-                      io_dict: dict, out_log: Optional[logging.Logger] = None) -> dict:
-    if not container_path:
-        return io_dict
-
-    unique_dir = str(Path(create_unique_dir()).resolve())
-    container_io_dict: dict = {"in": {}, "out": {}, "unique_dir": unique_dir}
-
-    # IN files COPY and assign INTERNAL PATH
-    for file_ref, file_path in io_dict["in"].items():
-        if file_path:
-            if Path(file_path).exists():
-                shutil.copy2(file_path, unique_dir)
-                log(f"Copy: {file_path} to {unique_dir}")
-                container_io_dict["in"][file_ref] = str(
-                    Path(container_volume_path).joinpath(Path(file_path).name)
-                )
-            else:
-                # Default files in GMXLIB path like gmx_solvate -> input_solvent_gro_path (spc216.gro)
-                container_io_dict["in"][file_ref] = file_path
-
-    # OUT files assign INTERNAL PATH
-    for file_ref, file_path in io_dict["out"].items():
-        if file_path:
-            container_io_dict["out"][file_ref] = str(
-                Path(container_volume_path).joinpath(Path(file_path).name)
-            )
-
-    return container_io_dict
-
-
-def copy_to_host(container_path: str, container_io_dict: dict, io_dict: dict):
-    if not container_path:
-        return
-
-    # OUT files COPY
-    for file_ref, file_path in container_io_dict["out"].items():
-        if file_path:
-            container_file_path = str(
-                Path(container_io_dict["unique_dir"]).joinpath(Path(file_path).name)
-            )
-            if Path(container_file_path).exists():
-                shutil.copy2(container_file_path, io_dict["out"][file_ref])
-
-
 def singularity_sif_name(container_image: Union[str, Path]) -> str:
     """Local ``.sif`` file name for a Singularity/Apptainer image reference.
 
@@ -650,86 +604,6 @@ def get_singularity_image(
         raise FileNotFoundError(msg)
     os.replace(tmp_path, sif_path)
     return str(sif_path)
-
-
-def create_cmd_line(
-    cmd: list[str],
-    container_path: Optional[Union[str, Path]] = "",
-    host_volume: Optional[Union[str, Path]] = None,
-    container_volume: Optional[Union[str, Path]] = None,
-    container_working_dir: Optional[Union[str, Path]] = None,
-    container_user_uid: Optional[str] = None,
-    container_shell_path: Optional[Union[str, Path]] = None,
-    container_image: Optional[Union[str, Path]] = None,
-    out_log: Optional[logging.Logger] = None,
-    global_log: Optional[logging.Logger] = None
-) -> list[str]:
-    container_path = container_path or ""
-    if str(container_path).endswith("singularity"):
-        log("Using Singularity image %s" % container_image, out_log, global_log)
-        container_image = get_singularity_image(
-            container_image=str(container_image),
-            container_path=container_path,
-            out_log=out_log,
-            global_log=global_log,
-        )
-        singularity_cmd: list[str] = [
-            str(container_path),
-            "exec",
-            "-e",
-            "--bind",
-            str(host_volume) + ":" + str(container_volume),
-            str(container_image),
-        ]
-        # If we are working on a mac remove -e option because is still no available
-        if platform == "darwin":
-            if "-e" in singularity_cmd:
-                singularity_cmd.remove("-e")
-
-        cmd = ['"' + " ".join(cmd) + '"']
-        singularity_cmd.extend([str(container_shell_path), "-c"])
-        return singularity_cmd + cmd
-
-    elif str(container_path).endswith("docker"):
-        log("Using Docker image %s" % container_image, out_log, global_log)
-        docker_cmd = [str(container_path), "run"]
-        if container_working_dir:
-            docker_cmd.append("-w")
-            docker_cmd.append(str(container_working_dir))
-        if container_volume:
-            docker_cmd.append("-v")
-            docker_cmd.append(str(host_volume) + ":" + str(container_volume))
-        if container_user_uid:
-            docker_cmd.append("--user")
-            docker_cmd.append(container_user_uid)
-
-        docker_cmd.append(str(container_image))
-
-        cmd = ['"' + " ".join(cmd) + '"']
-        docker_cmd.extend([str(container_shell_path), "-c"])
-        return docker_cmd + cmd
-
-    elif str(container_path).endswith("pcocc"):
-        # pcocc run -I racov56:pmx cli.py mutate -h
-        log("Using pcocc image %s" % container_image, out_log, global_log)
-        pcocc_cmd = [str(container_path), "run", "-I", str(container_image)]
-        if container_working_dir:
-            pcocc_cmd.append("--cwd")
-            pcocc_cmd.append(str(container_working_dir))
-        if container_volume:
-            pcocc_cmd.append("--mount")
-            pcocc_cmd.append(str(host_volume) + ":" + str(container_volume))
-        if container_user_uid:
-            pcocc_cmd.append("--user")
-            pcocc_cmd.append(container_user_uid)
-
-        cmd = ['\\"' + " ".join(cmd) + '\\"']
-        pcocc_cmd.extend([str(container_shell_path), "-c"])
-        return pcocc_cmd + cmd
-
-    else:
-        # log('Not using any container', out_log, global_log)
-        return cmd
 
 
 def get_doc_dicts(doc: Optional[str]):

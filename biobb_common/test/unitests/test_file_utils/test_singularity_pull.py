@@ -100,14 +100,6 @@ def test_pull_without_output_raises(fake_pull):
         fu.get_singularity_image(GALAXY)
 
 
-def test_create_cmd_line_uses_resolved_image(fake_pull):
-    cmd = fu.create_cmd_line(["echo", "hi"], container_path="singularity",
-                             host_volume="/tmp/sandbox", container_volume="/data",
-                             container_shell_path="/bin/bash", container_image=GALAXY)
-    assert str(fake_pull / SIF) in cmd
-    assert GALAXY not in cmd
-
-
 class Block(BiobbObject):
     """
     | biobb_common Block
