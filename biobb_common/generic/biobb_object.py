@@ -309,7 +309,8 @@ class BiobbObject:
         container, in ``container_volume_path``), and ``unique_dir``, the absolute host path of the
         sandbox. Without sandbox (disable_sandbox): the paths of ``io_dict`` and the absolute cwd."""
         if self.disable_sandbox:
-            self.stage_io_dict = self.io_dict.copy()
+            # A copy of the inner dicts too: blocks change the staged paths (ie: gromacs -noappend renaming)
+            self.stage_io_dict = {io: dict(self.io_dict.get(io, {})) for io in ["in", "out"]}
             # If we are not using a sandbox, we use the current working directory as the unique directory
             self.stage_io_dict["unique_dir"] = os.getcwd()
             return
@@ -575,9 +576,15 @@ class BiobbObject:
     def copy_to_host(self):
         """Copy output files from the sandbox to the host system (from stage to out). A dir output
         named .zip is a file, as for the inputs in :meth:`stage_files`. Without sandbox
-        (disable_sandbox) the command writes the outputs at their paths: there is nothing to copy.
+        (disable_sandbox) the command writes the outputs at their paths: only the outputs that the
+        block renamed in ``stage_io_dict`` (ie: gromacs -noappend, md.part0001.gro) are moved to them.
         Called by :meth:`launch` after :meth:`run`: blocks do not call it."""
         if self.disable_sandbox:
+            for file_ref, file_path in self.stage_io_dict.get("out", {}).items():
+                dest_path = self.io_dict["out"].get(file_ref)
+                if file_path and dest_path and Path(file_path) != Path(dest_path) and Path(file_path).exists():
+                    fu.log(f"Moving file to its output path: {file_path} --> {dest_path}", self.out_log, self.global_log)
+                    shutil.move(file_path, dest_path)
             return
         for file_ref, file_path in self.stage_io_dict["out"].items():
             dest_path = Path(self.io_dict["out"][file_ref])

@@ -106,6 +106,16 @@ class NoSandboxFolderTest(FolderTest):
         os.makedirs(self.io_dict["out"]["output_folder"], exist_ok=True)
 
 
+class RenamedOutputFolderTest(FolderTest):
+    """FolderTest whose tool writes the output with another name, like gromacs mdrun -noappend (md.part0001.gro)."""
+    __doc__ = FolderTest.__doc__
+
+    def run(self) -> None:
+        self.stage_io_dict["out"]["output_folder"] += ".part0001"
+        os.makedirs(self.sandbox_file("output_folder"))
+        Path(self.sandbox_file("output_folder"), "file_1.txt").write_text("1")
+
+
 class ExitCodeFolderTest(StepsFolderTest):
     """FolderTest whose command fails: run() sets self.return_code."""
     __doc__ = FolderTest.__doc__
@@ -382,6 +392,17 @@ class TestBiobbObjectLaunch():
         Path("output_folder.zip").write_text("stale")
         assert ZipFolderTest(properties=properties, output_folder=str(output)).launch() == 0
         assert zipfile.ZipFile(output).namelist() == ["file_1.txt"] and Path("output_folder.zip").read_text() == "stale"
+
+    @pytest.mark.parametrize("disable_sandbox", [True, False])
+    def test_renamed_output(self, tmp_path, monkeypatch, disable_sandbox):
+        """An output that the block renames in stage_io_dict (ie: gromacs -noappend, md.part0001.gro) keeps its
+        path in io_dict and reaches it, with and without sandbox (stage_io_dict copies the inner dicts of io_dict)."""
+        monkeypatch.chdir(tmp_path)
+        properties = {**self.properties, "disable_sandbox": disable_sandbox, "path": str(tmp_path / "step"), "sandbox_path": str(tmp_path)}
+        block = RenamedOutputFolderTest(properties=properties, output_folder="output_folder")
+        assert block.launch() == 0
+        assert block.io_dict["out"]["output_folder"] == "output_folder"
+        assert (tmp_path / "output_folder" / "file_1.txt").is_file() and not (tmp_path / "output_folder.part0001").exists()
 
     def test_missing_outputs_warn(self, tmp_path):
         properties = {**self.properties, "sandbox_path": str(tmp_path / "sandboxes")}
