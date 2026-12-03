@@ -116,6 +116,16 @@ class TestBiobbObjectInit:
         # check_properties() only checks the given properties
         assert obj._init_properties == {"label": "local"}
 
+    def test_env_vars_dict_is_a_copy(self, global_properties):
+        """Blocks add variables to env_vars_dict (ie: GMXLIB): the dict of the properties, which other steps
+        can share, does not get them."""
+        global_properties["env_vars_dict"] = {"A": "1"}
+        properties = {"env_vars_dict": {"B": "2"}}
+        for obj in Block(input_path="i", output_path="o"), Block(input_path="i", output_path="o", properties=properties):
+            obj.env_vars_dict["GMXLIB"] = "/gmxlib"
+        assert global_properties["env_vars_dict"] == {"A": "1"} and properties["env_vars_dict"] == {"B": "2"}
+        assert Block(input_path="i", output_path="o", properties={"env_vars_dict": None}).env_vars_dict == {}
+
     def test_docstring_default_that_is_not_a_literal(self):
         class Unquoted(Block):
             __doc__ = DOCSTRING.replace('("tool")', "(tool)")

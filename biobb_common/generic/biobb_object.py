@@ -142,7 +142,8 @@ class BiobbObject:
         self.return_code: int = 0
         self.timeout: Optional[int] = properties.get("timeout", None)
         self.tmp_files: list[Union[str, Path]] = []
-        self.env_vars_dict: dict = properties.get("env_vars_dict", {})
+        # A copy: blocks add variables to it (ie: GMXLIB) and the dict of the properties can be shared with other steps
+        self.env_vars_dict: dict = dict(properties.get("env_vars_dict") or {})
         self.shell_path: Union[str, Path] = properties.get("shell_path", os.getenv("SHELL", "/bin/bash"))
         self.dev: Optional[str] = properties.get("dev", None)
         self.check_extensions: bool = properties.get("check_extensions", True)
