@@ -74,8 +74,9 @@ class ConfReader:
             return dict()
         config_dict = dict()
         config_tokens = str(config).split("#")
-        if (json_string := config_tokens[0].strip()).startswith("{"):
-            config_dict = json.loads(trans_galaxy_charmap(json_string))
+        # Galaxy passes the JSON escaped ({ -> __oc__, " -> __dq__, # -> __pd__): decode it before checking for "{"
+        if (json_string := trans_galaxy_charmap(config_tokens[0].strip())).startswith("{"):
+            config_dict = json.loads(json_string)
         else:
             config_file_path = Path(config_tokens[0]).resolve()
             if not config_file_path.exists():

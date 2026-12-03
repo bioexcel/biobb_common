@@ -1,6 +1,6 @@
 # type: ignore
 from biobb_common.tools import test_fixtures as fx
-from biobb_common.configuration.settings import ConfReader
+from biobb_common.configuration.settings import ConfReader, GALAXY_CHARACTER_MAP
 
 
 class TestConfReader():
@@ -19,6 +19,15 @@ class TestConfReader():
 
         with fx.raises(Exception):
             conf = ConfReader(self.paths['config_incomplete'])
+
+    def test_confreader_galaxy_json(self):
+        # Galaxy passes the JSON of the properties form escaped: { -> __oc__, " -> __dq__, # -> __pd__
+        config = '{"properties": {"pdb_code": "1AKI", "filter": ["ATOM"], "title": "#1"}}'
+        for code, char in GALAXY_CHARACTER_MAP.items():
+            config = config.replace(char, code)
+        assert config.startswith('__oc____dq__properties__dq__')
+        prop_dic = ConfReader(config).get_prop_dic()
+        assert (prop_dic['pdb_code'], prop_dic['filter'], prop_dic['title']) == ('1AKI', ['ATOM'], '#1')
 
     def test_confreader_paths(self):
         print()  # Add a new line for better readability in the console
