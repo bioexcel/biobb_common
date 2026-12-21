@@ -415,7 +415,7 @@ class BiobbObject:
         # Singularity
         if self.container_path.endswith("singularity") or self.container_path.endswith("apptainer"):
 
-            runtime = "apptainer" if self.container_path.endswith("apptainer") else "singularity"
+            # runtime = "apptainer" if self.container_path.endswith("apptainer") else "singularity"
             fu.log(
                 "Using %s image %s" % (self.container_path, self.container_image),
                 self.out_log,
