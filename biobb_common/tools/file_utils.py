@@ -151,6 +151,30 @@ def zip_list(
         out_log.info("to: " + str(Path(zip_file).resolve()))
 
 
+# The ASCII characters that the shell does not interpret (those that shlex.quote leaves unquoted)
+_SHELL_SAFE_ASCII = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_@%+=:,./-")
+
+
+def is_shell_safe(text: str) -> bool:
+    """True if the shell reads **text** as it is, without quoting: ASCII letters and digits,
+    ``_ @ % + = : , . / -`` and non-ASCII characters (ie: accented letters). False for an empty text."""
+    return bool(text) and all(char in _SHELL_SAFE_ASCII or ord(char) > 127 for char in text)
+
+
+# Each folder or file name of a zip member: no character the shell interprets
+_ZIP_NAME_PART = re.compile(r"[A-Za-z0-9_.+-]+")
+
+
+def _is_safe_zip_member(name: str) -> bool:
+    """True if every part of the zip member **name** is a plain name: no shell syntax, no ``.`` or
+    ``..``, no absolute path and no part that starts with ``-`` (it would be read as an option)."""
+    parts = name.rstrip("/").split("/")
+    return all(
+        _ZIP_NAME_PART.fullmatch(part) and part not in (".", "..") and not part.startswith("-")
+        for part in parts
+    )
+
+
 def unzip_list(
     zip_file: Union[str, Path], dest_dir: Optional[Union[str, Path]] = None, out_log: Optional[logging.Logger] = None
 ) -> list[str]:
@@ -164,8 +188,18 @@ def unzip_list(
 
     Returns:
         :obj:`list` of :obj:`str`: list of paths of the extracted files.
+
+    Raises:
+        ValueError: If a member name of **zip_file** is not a plain file name. Nothing is extracted.
     """
     with zipfile.ZipFile(zip_file, "r") as zip_f:
+        # The names end up unquoted in the command lines that CmdWrapper runs through a shell
+        for name in zip_f.namelist():
+            if not _is_safe_zip_member(name):
+                raise ValueError(
+                    f"Unsupported file name in {zip_file}: {name!r}. "
+                    "Only letters, digits, '_', '.', '+' and '-' (not at the start) are allowed"
+                )
         zip_f.extractall(path=dest_dir)
         file_list = [str(Path(str(dest_dir)).joinpath(f)) for f in zip_f.namelist()]
 

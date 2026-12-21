@@ -544,12 +544,34 @@ class BiobbObject:
             pass
             # fu.log('Not using any container', self.out_log, self.global_log)
 
+    def _check_cmd_file_names(self) -> None:
+        """ValueError if a folder or file name of an input or output path that the shell would interpret
+        (ie: ``a$(id).gro`` or ``my file.pdb``) is in ``self.cmd``: CmdWrapper runs it through a shell,
+        which would run the command in the name or split it. Names that are not in the command line are
+        not checked, nor the files inside an input folder."""
+        cmd_line = " ".join(str(item) for item in self.cmd)
+        # The staged paths, and the host paths for the blocks that do not stage their files
+        for paths in (self.stage_io_dict, self.io_dict):
+            for io in ("in", "out"):
+                for file_ref, file_path in paths.get(io, {}).items():
+                    if not isinstance(file_path, (str, os.PathLike)):
+                        continue
+                    for name in Path(file_path).parts:
+                        if name in cmd_line and not fu.is_shell_safe(name):
+                            message = (f"The name {name!r} in the path of {file_ref} ({file_path}) has characters that the "
+                                       "shell interprets, and the command line runs through a shell: rename it using only "
+                                       "letters, digits and _ @ % + = : , . -")
+                            fu.log(message, self.out_log, self.global_log, level=logging.ERROR)
+                            raise ValueError(message)
+
     def execute_command(self, cwd: Optional[Union[str, Path]] = None):
         """Run ``self.cmd`` in the sandbox (the current directory without sandbox), or in **cwd**, a
-        folder inside it, and set ``self.return_code`` to its exit code."""
+        folder inside it, and set ``self.return_code`` to its exit code. ValueError, before running it,
+        if the name of an input or output file in it has characters that the shell interprets."""
         if cwd:
             # ValueError if it is not in the sandbox
             self.staged_path(cwd)
+        self._check_cmd_file_names()
         self.return_code = cmd_wrapper.CmdWrapper(
             cmd=self.cmd,
             shell_path=self.shell_path,
