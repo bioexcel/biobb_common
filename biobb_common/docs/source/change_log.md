@@ -1,5 +1,15 @@
 # Biobb_common ChangeLog
 
+## What's new in version [5.4.1](https://github.com/bioexcel/biobb_common/releases/tag/v5.4.1)?
+
+* [FIX] Security: file names could run shell commands ([#21](https://github.com/bioexcel/biobb_common/issues/21)). The command of a block runs through a shell, and the names of its files reached it unquoted: a topology zip with a member named `topol$(sh posre.itp).top` ran `posre.itp` in `grompp`, `solvate`, `genion` and `trjcat`, and an input or output file named like `a$(id).gro` did the same in any block that runs a command. Unzipping a topology or trajectory zip now fails if a member name has characters other than letters, digits and `_ . + -`, and a block fails before running its command if the name of one of its files in the command line has characters that the shell interprets. Rename such files using letters, digits and `_ @ % + = : , . -` (accented letters are fine).
+* [FIX] Galaxy: the properties that Galaxy passes to `--config`, an escaped JSON, were taken for a file name, so the blocks failed with `FileNotFoundError` since 5.0.0.
+* [FIX] The environment variables that a block adds for its tool (ie: `CP2K_DATA_DIR` in biobb_cp2k, `GMXLIB` in biobb_pmx) no longer end up in the `env_vars_dict` property, which workflow steps and the global properties can share.
+* [FIX] With `disable_sandbox`, the outputs that a tool writes with another name (ie: `md.part0001.gro` of GROMACS `mdrun -noappend`) are moved to the requested paths.
+* [UPDATE] Provenance: namelist parameter files are described after the software of the block ("GOdMD namelist", "AmberTools Sander namelist", or "Fortran namelist" if the block documents none) instead of always "AMBER namelist".
+* [UPDATE] The JSON schema names the conda package of xxhash, `python-xxhash`.
+* [UPDATE] `file_utils.create_cmd_line()`, `copy_to_container()` and `copy_to_host()` are removed: unused since 5.4.0, where the `BiobbObject` methods do this work.
+
 ## What's new in version [5.4.0](https://github.com/bioexcel/biobb_common/releases/tag/v5.4.0)?
 
 This release moves the work that every building block used to repeat into `BiobbObject`: checking the inputs, the restart, copying the files to the sandbox and the outputs back, cleaning up and logging. Each block keeps only what is specific to its tool, so blocks are shorter, they all behave the same way, and a fix in biobb_common now reaches all of them. Workflows that create blocks and call `launch()` or the launcher functions need no changes. Blocks written for earlier versions do.
